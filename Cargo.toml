@@ -13,9 +13,9 @@ rust-version = "1.84"
 build = "build.rs"
 
 [dependencies]
-windows-numerics = "0.3"
-windows-future = "0.3"
-windows-core = "0.62"
+windows-numerics = "0.100"
+windows-future = "0.100"
+windows-core = "0.100"
 
 [dependencies.windows]
 version = "0.62"
