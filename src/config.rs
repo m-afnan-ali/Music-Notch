@@ -58,7 +58,9 @@ fn path() -> Option<PathBuf> {
 impl Config {
     pub fn load() -> Self {
         let mut c = Self::default();
-        let Some(text) = path().and_then(|p| fs::read_to_string(p).ok()) else { return c };
+        // A real settings file is a few hundred bytes; ignore anything huge.
+        let small = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() <= 64 * 1024);
+        let Some(text) = path().filter(small).and_then(|p| fs::read_to_string(p).ok()) else { return c };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -66,11 +68,11 @@ impl Config {
             let b = v == "1" || v.eq_ignore_ascii_case("true");
             match (k, n) {
                 ("anchor", Some(n)) => c.anchor = n.clamp(0, 2),
-                ("x_off", Some(n)) => c.x_off = n,
-                ("y_off", Some(n)) => c.y_off = n.max(0),
+                ("x_off", Some(n)) => c.x_off = n.clamp(-100_000, 100_000),
+                ("y_off", Some(n)) => c.y_off = n.clamp(0, 100_000),
                 ("scale", Some(n)) => c.scale = n.clamp(70, 160),
                 ("opacity", Some(n)) => c.opacity = n.clamp(30, 100),
-                ("monitor", _) => c.monitor = v.to_string(),
+                ("monitor", _) => c.monitor = v.chars().filter(|c| !c.is_control()).take(64).collect(),
                 ("expand_on_hover", _) => c.expand_on_hover = b,
                 ("hide_when_idle", _) => c.hide_when_idle = b,
                 ("album_tint", _) => c.album_tint = b,

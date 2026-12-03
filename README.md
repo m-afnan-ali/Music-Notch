@@ -39,7 +39,7 @@ Made by **[USRNME](https://github.com/m-afnan-ali)**
 - **Smooth, physical animations**: spring-based morphing, crossfades between songs, scrolling titles, and colors taken from the album art.
 - **Multi-monitor and high-DPI aware**: pick any display, and the notch stays crisp at any scaling.
 - **Stays out of your way**: it never steals focus, clicks pass straight through everything around the pill, and it steps aside for fullscreen games and videos.
-- **Single 350 KB `.exe`**: nothing to install, no runtime needed.
+- **Single ~550 KB `.exe`**: no runtime to install, nothing else needed.
 
 ## Featherweight by design
 
@@ -49,7 +49,7 @@ Made by **[USRNME](https://github.com/m-afnan-ali)**
 | CPU while music plays, song-name view | **~1–2% of one core** |
 | CPU while music plays, visualizer view | **~1% of one core** |
 | CPU with animation off, or when paused | **0%** (the process sleeps) |
-| Download size | **~350 KB** |
+| Download size | **~550 KB** (no runtime to install) |
 
 *Measured on Windows 11 at 200% display scaling.*
 
@@ -100,6 +100,10 @@ Settings are saved to `%APPDATA%\MusicNotch\settings.ini`.
 | Swipe left / right | Previous / next song (when locked with hover-expand off) |
 | Right-click the notch or tray icon | Settings, snap to center, lock, hide, quit |
 | Left-click the tray icon | Open Settings |
+
+## Security
+
+Music Notch has no network access and needs no admin rights. DLLs load from System32 only, so a malicious DLL dropped next to the exe can't hijack it. The exe has full exploit mitigations (ASLR, DEP, Control Flow Guard and CET), and everything it reads from other apps is cleaned and size-limited. Every release ships with SHA-256 checksums and signed build provenance, so you can verify your download. Details, and how to report a vulnerability privately, are in [SECURITY.md](SECURITY.md).
 
 ## Privacy
 

@@ -1,0 +1,9 @@
+# Security and portability for the Windows build.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  # Bundle the C runtime so the exe has no VCRUNTIME140.dll dependency: it runs
+  # on a clean Windows install, and there is one fewer DLL that could be planted.
+  "-C", "target-feature=+crt-static",
+  # Control Flow Guard: blocks many code-reuse exploits.
+  "-C", "control-flow-guard",
+]

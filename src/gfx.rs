@@ -85,6 +85,10 @@ impl Gfx {
             let frame = dec.GetFrame(0).ok()?;
             let (mut w, mut h) = (0u32, 0u32);
             frame.GetSize(&mut w, &mut h).ok()?;
+            // Cover art is untrusted: refuse absurd dimensions (decompression bombs).
+            if w > 10_000 || h > 10_000 || (w as u64) * (h as u64) > 40_000_000 {
+                return None;
+            }
             let side = w.min(h);
             if side == 0 {
                 return None;

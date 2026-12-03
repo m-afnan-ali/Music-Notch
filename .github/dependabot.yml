@@ -1,0 +1,17 @@
+# Keeps the pinned build tools and Rust libraries current (security fixes included).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      windows-crates:
+        patterns: ["windows*"]

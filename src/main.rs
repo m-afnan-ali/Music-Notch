@@ -19,7 +19,10 @@ use windows::{
     Win32::Foundation::*,
     Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT},
     Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
-    Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+    Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW, SetDefaultDllDirectories, SetDllDirectoryW,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    },
     Win32::System::ProcessStatus::K32EmptyWorkingSet,
     Win32::System::Threading::{CreateMutexW, GetCurrentProcess},
     Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
@@ -83,6 +86,10 @@ fn main() {
     };
 
     unsafe {
+        // Security first: any DLL loaded from now on comes from System32 only,
+        // never from the exe's folder or the current directory.
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Single instance.
         let _mutex = CreateMutexW(None, true, w!("Local\\MusicNotch.SingleInstance"));
@@ -219,7 +226,8 @@ unsafe fn load_icon(hinst: HINSTANCE, size: i32) -> HICON {
 
 /// Opt in to dark context menus (undocumented uxtheme ordinals, safe no-op if missing).
 unsafe fn enable_dark_menus() {
-    let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+    // System32 only - never a uxtheme.dll planted next to the exe.
+    let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
     if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
         let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
         set_mode(1); // AllowDark

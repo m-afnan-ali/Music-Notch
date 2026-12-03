@@ -3,6 +3,19 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.2] - 2026-12-03
+
+### Security
+- **Blocked "planted DLL" attacks.** Windows used to look for some of the DLLs Music Notch needs (such as `d2d1.dll`) in the app's own folder first, so a malicious DLL placed next to the exe (for example in a Downloads folder) would have run inside Music Notch. DLLs now load from System32 only.
+- Full exploit mitigations: Control Flow Guard and CET shadow-stack compatibility, alongside ASLR and DEP. CI fails the build if any are missing.
+- Song titles, artists and app ids from other apps are stripped of control and text-direction-spoofing characters and capped in length. Cover art is size- and dimension-limited before decoding. The settings file is size-limited and its values are clamped.
+- Releases now include `SHA256SUMS.txt` and signed build provenance, so downloads can be verified.
+- Build pipeline hardened: third-party actions pinned to exact commits, least-privilege token, the Inno Setup download is verified by hash and signature, and every build runs `cargo audit` and the unit tests. Dependabot keeps the pinned versions current.
+- Added `SECURITY.md` with a private way to report vulnerabilities.
+
+### Fixed
+- Music Notch no longer needs the Visual C++ runtime (`VCRUNTIME140.dll`), so it starts on a clean Windows install.
+
 ## [1.1.1] - 2026-11-19
 
 ### Fixed

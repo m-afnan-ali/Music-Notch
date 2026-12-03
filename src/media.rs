@@ -225,15 +225,17 @@ fn refresh(sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<Track>>, notify
 
 fn read(s: &Session, st: &mut State) -> Option<Track> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let title = props.Title().ok()?.to_string();
+    // Everything here comes from whichever app or website is playing, so it is
+    // untrusted: clean and cap it before it reaches layout and rendering.
+    let title = clean(&props.Title().ok()?.to_string(), MAX_TEXT);
     if title.is_empty() {
         return None;
     }
-    let mut artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
+    let mut artist = clean(&props.Artist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
     if artist.is_empty() {
-        artist = props.AlbumArtist().map(|h| h.to_string()).unwrap_or_default();
+        artist = clean(&props.AlbumArtist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
     }
-    let app = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+    let app = clean(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default(), MAX_APP_ID);
 
     let mut h = DefaultHasher::new();
     (&app, &title, &artist).hash(&mut h);
@@ -302,10 +304,47 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
     })
 }
 
+/// Longest title/artist we keep (characters). Real titles are far shorter.
+const MAX_TEXT: usize = 300;
+/// Longest app id we keep.
+const MAX_APP_ID: usize = 260;
+/// Largest cover art file we read. Real covers are a few hundred KB.
+const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Removes control characters and invisible direction overrides (which can
+/// hide or spoof text), collapses whitespace runs and caps the length.
+fn clean(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max * 4));
+    let mut count = 0;
+    let mut last_space = true;
+    for c in s.chars() {
+        let spoofing = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}');
+        if c.is_control() || spoofing {
+            continue;
+        }
+        if c.is_whitespace() {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+            out.push(' ');
+        } else {
+            last_space = false;
+            out.push(c);
+        }
+        count += 1;
+        if count >= max {
+            out.push('…');
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn read_thumb(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
     let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
     let size = stream.Size().ok()?;
-    if size == 0 || size > 16 * 1024 * 1024 {
+    if size == 0 || size > MAX_COVER_BYTES {
         return None;
     }
     let size = size as u32;
@@ -316,4 +355,37 @@ fn read_thumb(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) 
     let mut v = vec![0u8; n];
     reader.ReadBytes(&mut v).ok()?;
     Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean;
+
+    #[test]
+    fn keeps_normal_titles() {
+        assert_eq!(clean("Tu hai kahan", 300), "Tu hai kahan");
+        assert_eq!(clean("Mephisto · QUEEN BEE 🎵", 300), "Mephisto · QUEEN BEE 🎵");
+        assert_eq!(clean("ミッドナイト", 300), "ミッドナイト");
+    }
+
+    #[test]
+    fn strips_control_and_spoofing_characters() {
+        assert_eq!(clean("bad\u{0}\u{7}name\r\n", 300), "badname");
+        // Right-to-left override could make "exe.txt" display as "txt.exe".
+        assert_eq!(clean("song\u{202E}txt.exe", 300), "songtxt.exe");
+        assert_eq!(clean("a\u{2066}b\u{2069}c\u{200F}", 300), "abc");
+    }
+
+    #[test]
+    fn collapses_whitespace() {
+        assert_eq!(clean("  lots \t of   space  ", 300), "lots of space");
+    }
+
+    #[test]
+    fn caps_length() {
+        let long = "x".repeat(10_000);
+        let out = clean(&long, 300);
+        assert_eq!(out.chars().count(), 301); // 300 + ellipsis
+        assert!(out.ends_with('…'));
+    }
 }

@@ -7,6 +7,13 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
+    // Security: load the DLLs the exe depends on only from System32, never from
+    // the exe's own folder (blocks "planted DLL" attacks, e.g. a fake d2d1.dll
+    // dropped next to the exe in Downloads), and mark the exe compatible with
+    // hardware shadow stacks (CET), which stop return-address hijacking.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    println!("cargo:rustc-link-arg-bins=/CETCOMPAT");
+
     let version = env::var("CARGO_PKG_VERSION").unwrap();
     let mut parts: Vec<String> =
         version.split(['.', '-', '+']).take(3).map(|p| p.parse::<u16>().unwrap_or(0).to_string()).collect();

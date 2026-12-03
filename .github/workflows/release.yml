@@ -1,9 +1,14 @@
 name: Build & Release
 
-# Every push and pull request is checked, built (app + installer) and the
-# installer is tested on a clean machine. Pushing a tag like v1.2.0 also
-# publishes a GitHub release with the installer, the portable exe and that
-# version's CHANGELOG notes.
+# Every push and pull request is checked, built (app + installer), scanned
+# for vulnerable dependencies, and the installer is tested on a clean machine.
+# Pushing a tag like v1.2.0 also publishes a GitHub release with the
+# installer, the portable exe, SHA-256 checksums, signed build provenance and
+# that version's CHANGELOG notes.
+#
+# Supply-chain hardening: third-party actions are pinned to exact commits
+# (Dependabot proposes updates), the token gets the least permissions needed,
+# and the Inno Setup download is verified by hash and signature.
 
 on:
   push:
@@ -12,26 +17,32 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write      # publish the release (tags only)
+      id-token: write      # sign build provenance
+      attestations: write  # store build provenance
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       # Pinned so CI lints match local builds; bump deliberately.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.89.0"
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Read version
         id: ver
@@ -55,19 +66,50 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint
-        run: cargo clippy --release --locked -- -D warnings
+        run: cargo clippy --release --locked --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --release --locked
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-audit
+
+      - name: Scan dependencies for known vulnerabilities
+        run: cargo audit
 
       - name: Build
         run: cargo build --release --locked
 
-      # Pinned Inno Setup version in a private folder, so every build uses
-      # exactly the same installer compiler.
+      # The exe must keep its exploit protections.
+      - name: Check exe hardening
+        run: |
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dumpbin) { Write-Warning "dumpbin not found; skipping"; exit 0 }
+          $h = & $dumpbin.FullName /NOLOGO /HEADERS target\release\music-notch.exe | Out-String
+          $l = & $dumpbin.FullName /NOLOGO /LOADCONFIG target\release\music-notch.exe | Out-String
+          $d = & $dumpbin.FullName /NOLOGO /DEPENDENTS target\release\music-notch.exe | Out-String
+          foreach ($need in 'Dynamic base', 'NX compatible', 'High Entropy Virtual Addresses', 'Control Flow Guard', 'CET compatible') {
+            if ($h -notmatch [regex]::Escape($need)) { throw "Missing exploit protection: $need" }
+          }
+          if ($l -notmatch '0800 Dependent Load Flag') { throw "DLLs are not restricted to System32" }
+          if ($d -match 'VCRUNTIME') { throw "exe depends on the VC++ runtime" }
+          Write-Host "Hardening OK"
+
+      # Pinned Inno Setup version, verified by hash and signature, installed to
+      # a private folder, so every build uses exactly the same compiler.
       - name: Install Inno Setup 6.7.4
         run: |
           $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
-          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\innosetup.exe"
+          $file = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest $url -OutFile $file
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c") { throw "Inno Setup download hash mismatch: $hash" }
+          $sig = Get-AuthenticodeSignature $file
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Pyrsys') { throw "Inno Setup signature invalid" }
           $dir = "$env:RUNNER_TEMP\inno"
-          Start-Process "$env:RUNNER_TEMP\innosetup.exe" -Wait -ArgumentList `
+          Start-Process $file -Wait -ArgumentList `
             '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir"
           if (-not (Test-Path "$dir\ISCC.exe")) { throw "Inno Setup did not install" }
           "ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
@@ -86,7 +128,11 @@ jobs:
           $v = "${{ steps.ver.outputs.version }}"
           Copy-Item "target\installer\Music-Notch-Setup-$v.exe" dist\
           Copy-Item target\release\music-notch.exe "dist\Music-Notch-$v-portable.exe"
-          Get-ChildItem dist | ForEach-Object { "{0}  {1:N0} KB" -f $_.Name, ($_.Length / 1KB) }
+          # Checksums so anyone can verify their download wasn't tampered with.
+          Get-ChildItem dist -Filter *.exe | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
 
       # Install, check, uninstall, check - on a clean machine, every build.
       - name: Test installer
@@ -115,27 +161,39 @@ jobs:
           Write-Host "Uninstall OK"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: music-notch-${{ steps.ver.outputs.version }}
           path: dist/*
 
+      # Signed proof that these exact files were built here, from this commit.
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/*.exe
+
       - name: Release notes from CHANGELOG
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          $v = [regex]::Escape("${{ steps.ver.outputs.version }}")
+          $v = "${{ steps.ver.outputs.version }}"
           $text = Get-Content CHANGELOG.md -Raw
-          $m = [regex]::Match($text, "(?ms)^## \[$v\][^\n]*\n(.*?)(?=^## \[|\z)")
+          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($v))\][^\n]*\n(.*?)(?=^## \[|\z)")
           $notes = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "See CHANGELOG.md." }
-          $notes += "`n`n---`n**Install:** download **Music-Notch-Setup-${{ steps.ver.outputs.version }}.exe** and run it. "
-          $notes += "Prefer no installer? Use the portable exe instead."
+          $notes += "`n`n---`n**Install:** download **Music-Notch-Setup-$v.exe** and run it. "
+          $notes += "Prefer no installer? Use the portable exe instead.`n`n"
+          $notes += "**Verify your download:** compare its SHA-256 with ``SHA256SUMS.txt`` "
+          $notes += "(PowerShell: ``Get-FileHash .\Music-Notch-Setup-$v.exe``), or check its signed build provenance with "
+          $notes += "``gh attestation verify Music-Notch-Setup-$v.exe --repo ${{ github.repository }}``."
           Set-Content notes.md $notes -Encoding utf8
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Music Notch ${{ github.ref_name }}
           body_path: notes.md
-          files: dist/*
+          files: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
           prerelease: ${{ contains(github.ref_name, '-') }}
