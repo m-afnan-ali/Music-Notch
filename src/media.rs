@@ -15,6 +15,7 @@ use std::{
 use windows::{
     Foundation::TypedEventHandler,
     Media::Control::*,
+    Media::MediaPlaybackAutoRepeatMode,
     Storage::Streams::{Buffer, DataReader, InputStreamOptions},
     Win32::Foundation::{HWND, LPARAM, WPARAM},
     Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
@@ -40,6 +41,14 @@ pub struct Track {
     pub thumb_id: u64,
     /// Which app is playing (its AppUserModelID, e.g. "Spotify.exe" or "Chrome").
     pub app: String,
+    /// The player lets us jump to a position.
+    pub can_seek: bool,
+    /// Shuffle on/off, or `None` if the player doesn't support it.
+    pub shuffle: Option<bool>,
+    /// Repeat mode (0 off, 1 one song, 2 all), or `None` if unsupported.
+    pub repeat: Option<u8>,
+    /// Every app currently offering media controls (for switching players).
+    pub players: Vec<String>,
 }
 
 impl Track {
@@ -58,17 +67,23 @@ impl Track {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
     Toggle,
     Next,
     Prev,
+    Shuffle,
+    Repeat,
 }
 
 enum Msg {
     Refresh,
     Resubscribe,
     Cmd(Cmd),
+    /// Jump to this many seconds into the track.
+    Seek(f64),
+    /// Show this app's media (by app id), or follow Windows' choice (`None`).
+    Prefer(Option<String>),
 }
 
 pub struct Media {
@@ -79,6 +94,14 @@ pub struct Media {
 impl Media {
     pub fn command(&self, c: Cmd) {
         let _ = self.tx.send(Msg::Cmd(c));
+    }
+
+    pub fn seek(&self, secs: f64) {
+        let _ = self.tx.send(Msg::Seek(secs));
+    }
+
+    pub fn prefer(&self, app: Option<String>) {
+        let _ = self.tx.send(Msg::Prefer(app));
     }
 }
 
@@ -137,40 +160,51 @@ fn worker(raw: isize, msg: u32, shared: Arc<Mutex<Track>>, tx: mpsc::Sender<Msg>
             Err(_) => thread::sleep(Duration::from_secs(3)),
         }
     };
-    {
-        let tx = tx.clone();
-        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = tx.send(Msg::Resubscribe);
-            Ok(())
-        }));
+    // Re-pick the session when Windows' current one changes or players come and go.
+    macro_rules! resub {
+        () => {{
+            let tx = tx.clone();
+            TypedEventHandler::new(move |_, _| {
+                let _ = tx.send(Msg::Resubscribe);
+                Ok(())
+            })
+        }};
     }
+    let _ = mgr.CurrentSessionChanged(&resub!());
+    let _ = mgr.SessionsChanged(&resub!());
 
     let mut sub: Option<Sub> = None;
     let mut st = State::default();
-    resubscribe(&mgr, &mut sub, &tx);
-    refresh(&sub, &mut st, &shared, &notify);
+    let mut preferred: Option<String> = None;
+    resubscribe(&mgr, &mut sub, &tx, &preferred);
+    refresh(&mgr, &sub, &mut st, &shared, &notify);
 
     loop {
         // Check back quickly while new cover art may still be on its way.
         let wait = if st.settling() { Duration::from_millis(700) } else { Duration::from_secs(4) };
+        let mut handle = |m: Msg, sub: &mut Option<Sub>| match m {
+            Msg::Cmd(c) => run_cmd(sub, c),
+            Msg::Seek(secs) => seek(sub, secs),
+            Msg::Resubscribe => resubscribe(&mgr, sub, &tx, &preferred),
+            Msg::Prefer(app) => {
+                preferred = app;
+                resubscribe(&mgr, sub, &tx, &preferred);
+            }
+            Msg::Refresh => {}
+        };
         match rx.recv_timeout(wait) {
-            Ok(Msg::Cmd(c)) => run_cmd(&sub, c),
-            Ok(Msg::Resubscribe) => resubscribe(&mgr, &mut sub, &tx),
             Ok(Msg::Refresh) => {
                 // Apps often fire several events at once - coalesce them.
                 thread::sleep(Duration::from_millis(40));
                 while let Ok(m) = rx.try_recv() {
-                    match m {
-                        Msg::Cmd(c) => run_cmd(&sub, c),
-                        Msg::Resubscribe => resubscribe(&mgr, &mut sub, &tx),
-                        Msg::Refresh => {}
-                    }
+                    handle(m, &mut sub);
                 }
             }
+            Ok(m) => handle(m, &mut sub),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
-        refresh(&sub, &mut st, &shared, &notify);
+        refresh(&mgr, &sub, &mut st, &shared, &notify);
     }
 }
 
@@ -181,17 +215,44 @@ fn run_cmd(sub: &Option<Sub>, c: Cmd) {
         Cmd::Toggle => s.TryTogglePlayPauseAsync(),
         Cmd::Next => s.TrySkipNextAsync(),
         Cmd::Prev => s.TrySkipPreviousAsync(),
+        Cmd::Shuffle => {
+            let on = s.GetPlaybackInfo().and_then(|i| i.IsShuffleActive()).and_then(|v| v.Value()).unwrap_or(false);
+            s.TryChangeShuffleActiveAsync(!on)
+        }
+        Cmd::Repeat => {
+            // Off -> all -> one song -> off, like most players.
+            let mode = s.GetPlaybackInfo().and_then(|i| i.AutoRepeatMode()).and_then(|v| v.Value()).unwrap_or_default();
+            let next = match mode {
+                MediaPlaybackAutoRepeatMode::None => MediaPlaybackAutoRepeatMode::List,
+                MediaPlaybackAutoRepeatMode::List => MediaPlaybackAutoRepeatMode::Track,
+                _ => MediaPlaybackAutoRepeatMode::None,
+            };
+            s.TryChangeAutoRepeatModeAsync(next)
+        }
     }
     .and_then(|op| op.join());
 }
 
-fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>) {
+fn seek(sub: &Option<Sub>, secs: f64) {
+    let Some(sub) = sub else { return };
+    let start = sub.s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
+    let ticks = start + (secs.max(0.0) * 1e7) as i64;
+    let _ = sub.s.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
+}
+
+fn app_id(s: &Session) -> String {
+    clean(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default(), MAX_APP_ID)
+}
+
+fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, preferred: &Option<String>) {
     if let Some(old) = sub.take() {
         let _ = old.s.RemoveMediaPropertiesChanged(old.tokens[0]);
         let _ = old.s.RemovePlaybackInfoChanged(old.tokens[1]);
         let _ = old.s.RemoveTimelinePropertiesChanged(old.tokens[2]);
     }
-    let Ok(s) = mgr.GetCurrentSession() else { return };
+    // The player the user picked, if it's still around; otherwise Windows' choice.
+    let picked = preferred.as_ref().and_then(|want| mgr.GetSessions().ok()?.into_iter().find(|s| &app_id(s) == want));
+    let Some(s) = picked.or_else(|| mgr.GetCurrentSession().ok()) else { return };
     macro_rules! handler {
         () => {{
             let tx = tx.clone();
@@ -207,15 +268,23 @@ fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>) {
     *sub = Some(Sub { s, tokens: [t0, t1, t2] });
 }
 
-fn refresh(sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<Track>>, notify: &dyn Fn()) {
-    let new = sub.as_ref().and_then(|s| read(&s.s, st)).unwrap_or_default();
+fn refresh(mgr: &Manager, sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<Track>>, notify: &dyn Fn()) {
+    let mut new = sub.as_ref().and_then(|s| read(&s.s, st)).unwrap_or_default();
+    new.players = mgr
+        .GetSessions()
+        .map(|list| list.into_iter().map(|s| app_id(&s)).filter(|a| !a.is_empty()).take(16).collect())
+        .unwrap_or_default();
     let mut cur = shared.lock().unwrap();
     let changed = cur.active != new.active
         || cur.key != new.key
         || cur.playing != new.playing
         || cur.thumb_id != new.thumb_id
         || (cur.dur - new.dur).abs() > 0.5
-        || (cur.position() - new.position()).abs() > 1.5;
+        || (cur.position() - new.position()).abs() > 1.5
+        || cur.shuffle != new.shuffle
+        || cur.repeat != new.repeat
+        || cur.can_seek != new.can_seek
+        || cur.players != new.players;
     if changed {
         *cur = new;
         drop(cur);
@@ -235,7 +304,7 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
     if artist.is_empty() {
         artist = clean(&props.AlbumArtist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
     }
-    let app = clean(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default(), MAX_APP_ID);
+    let app = app_id(s);
 
     let mut h = DefaultHasher::new();
     (&app, &title, &artist).hash(&mut h);
@@ -261,18 +330,32 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
         }
     }
 
-    let playing = s
-        .GetPlaybackInfo()
-        .and_then(|i| i.PlaybackStatus())
-        .map(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
+    let info = s.GetPlaybackInfo().ok();
+    let playing = info
+        .as_ref()
+        .and_then(|i| i.PlaybackStatus().ok())
+        .is_some_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    let controls = info.as_ref().and_then(|i| i.Controls().ok());
+    let can = |f: fn(&GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| {
+        controls.as_ref().and_then(|c| f(c).ok()).unwrap_or(false)
+    };
+    let shuffle = can(|c| c.IsShuffleEnabled())
+        .then(|| info.as_ref().and_then(|i| i.IsShuffleActive().ok()).and_then(|v| v.Value().ok()).unwrap_or(false));
+    let repeat = can(|c| c.IsRepeatEnabled()).then(|| {
+        match info.as_ref().and_then(|i| i.AutoRepeatMode().ok()).and_then(|v| v.Value().ok()) {
+            Some(MediaPlaybackAutoRepeatMode::Track) => 1,
+            Some(MediaPlaybackAutoRepeatMode::List) => 2,
+            _ => 0,
+        }
+    });
+    let can_seek = can(|c| c.IsPlaybackPositionEnabled());
 
     let (mut pos, mut dur) = (0.0, 0.0);
     if let Ok(tl) = s.GetTimelineProperties() {
         let secs = |d: windows::Foundation::TimeSpan| d.Duration as f64 / 1e7;
         let start = tl.StartTime().map(secs).unwrap_or(0.0);
         dur = tl.EndTime().map(secs).unwrap_or(0.0) - start;
-        pos = tl.Position().map(secs).unwrap_or(0.0);
+        pos = tl.Position().map(secs).unwrap_or(0.0) - start;
         if playing && dur > 0.0 {
             if let Ok(lu) = tl.LastUpdatedTime() {
                 let ft = unsafe { GetSystemTimePreciseAsFileTime() };
@@ -301,6 +384,10 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
         thumb_id: if st.thumb.is_some() { st.thumb_id } else { 0 },
         thumb: st.thumb.clone(),
         app,
+        can_seek: can_seek && dur > 0.0,
+        shuffle,
+        repeat,
+        players: Vec::new(),
     })
 }
 

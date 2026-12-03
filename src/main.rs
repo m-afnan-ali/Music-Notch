@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod anim;
+mod apps;
 mod audio;
 mod config;
 mod fullscreen;
@@ -17,7 +18,9 @@ use std::cell::RefCell;
 use windows::{
     core::*,
     Win32::Foundation::*,
-    Win32::Graphics::Gdi::{BeginPaint, EndPaint, ScreenToClient, PAINTSTRUCT},
+    Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, MonitorFromWindow, ScreenToClient, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    },
     Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
     Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryExW, SetDefaultDllDirectories, SetDllDirectoryW,
@@ -26,7 +29,9 @@ use windows::{
     Win32::System::ProcessStatus::K32EmptyWorkingSet,
     Win32::System::Threading::{CreateMutexW, GetCurrentProcess},
     Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-    Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+    Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    },
     Win32::UI::Shell::*,
     Win32::UI::WindowsAndMessaging::*,
 };
@@ -60,7 +65,19 @@ struct App {
     snapshot: Option<String>,
     volume: Volume,
     fs_checks: u32,
+    /// Games Windows has recognized (exe paths), refreshed every few minutes.
+    games: std::collections::HashSet<String>,
+    games_at: Option<std::time::Instant>,
+    /// The last app in front that wasn't us (for "Always hide over ...").
+    last_app: Option<String>,
+    /// The player the user picked, or None to follow Windows.
+    preferred: Option<String>,
+    /// Sideways-scroll accumulator for switching players.
+    hwheel: i32,
 }
+
+/// Id of the show/hide hotkey (Ctrl+Alt+N).
+const HOTKEY_TOGGLE: i32 = 1;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -169,6 +186,8 @@ fn main() {
         notch.sync_shown();
         SetTimer(Some(hwnd), T_TOPMOST, 1000, None);
         fullscreen::watch_foreground(hwnd, WM_APP_FOREGROUND);
+        // Ctrl+Alt+N shows/hides the notch (skipped quietly if another app owns it).
+        let _ = RegisterHotKey(Some(host), HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4E);
 
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if snapshot.is_some() {
@@ -189,6 +208,11 @@ fn main() {
                 snapshot,
                 volume: Volume::new(),
                 fs_checks: 0,
+                games: Default::default(),
+                games_at: None,
+                last_app: None,
+                preferred: None,
+                hwheel: 0,
             })
         });
         with_app(|a| {
@@ -304,6 +328,7 @@ fn apply(a: &mut App, act: Action) {
                 4 => a.cfg.locked ^= true,
                 5 => a.cfg.scroll_volume ^= true,
                 6 => a.cfg.hide_fullscreen ^= true,
+                7 => a.cfg.peek_on_change ^= true,
                 _ => {
                     autostart::set(!autostart::enabled());
                     if let Some(s) = a.settings.as_mut() {
@@ -351,9 +376,41 @@ fn apply(a: &mut App, act: Action) {
 }
 
 /// Hides the notch while a fullscreen app covers its monitor.
+/// Also steps aside for games (even windowed) and for apps on the user's
+/// "always hide over" list, when they're in front on the notch's screen.
 fn check_fullscreen(a: &mut App) {
-    let on = a.cfg.hide_fullscreen && fullscreen::active_on(&gfx::pick_monitor(&a.cfg).rect);
+    let mon = gfx::pick_monitor(&a.cfg);
+    let mut on = a.cfg.hide_fullscreen && fullscreen::active_on(&mon.rect);
+    if !on {
+        if let Some((path, hwnd)) = apps::foreground_app() {
+            let same_screen = gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+                .is_some_and(|m| m.rect == mon.rect);
+            let lower = path.to_lowercase();
+            let exe = lower.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
+            if same_screen && a.cfg.hide_apps.contains(&exe) {
+                on = true;
+            } else if same_screen && a.cfg.hide_fullscreen {
+                let stale = a.games_at.is_none_or(|t| t.elapsed().as_secs() > 300);
+                if stale {
+                    a.games = fullscreen::known_games();
+                    a.games_at = Some(std::time::Instant::now());
+                }
+                on = a.games.contains(&lower);
+            }
+        }
+    }
     a.notch.set_suppressed(on, &a.gfx, &a.cfg);
+}
+
+fn toggle_hidden(a: &mut App) {
+    a.notch.hidden ^= true;
+    refresh_notch(a);
+    a.notch.sync_shown();
+}
+
+fn pick_player(a: &mut App, app: Option<String>) {
+    a.preferred = app.clone();
+    a.media.prefer(app);
 }
 
 fn refresh_notch(a: &mut App) {
@@ -365,13 +422,66 @@ fn refresh_notch(a: &mut App) {
     }
 }
 
+struct MenuInfo {
+    locked: bool,
+    hidden: bool,
+    players: Vec<(String, String)>,
+    current: String,
+    following: bool,
+    last_exe: Option<String>,
+    last_listed: bool,
+}
+
 unsafe fn show_menu(host: HWND) {
-    let Some((locked, hidden)) = with_app(|a| (a.cfg.locked, a.notch.hidden)) else { return };
+    let Some(info) = with_app(|a| {
+        let last_exe = a
+            .last_app
+            .as_ref()
+            .and_then(|p| p.rsplit(['\\', '/']).next())
+            .map(|e| e.to_lowercase())
+            .filter(|e| e.ends_with(".exe") && e != "music-notch.exe");
+        MenuInfo {
+            locked: a.cfg.locked,
+            hidden: a.notch.hidden,
+            players: a.notch.track.players.iter().map(|p| (p.clone(), apps::display_name(p))).collect(),
+            current: a.notch.track.app.clone(),
+            following: a.preferred.is_none(),
+            last_listed: last_exe.as_ref().is_some_and(|e| a.cfg.hide_apps.contains(e)),
+            last_exe,
+        }
+    }) else {
+        return;
+    };
+    let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     let Ok(m) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(m, MF_STRING, 1, w!("Settings…"));
     let _ = AppendMenuW(m, MF_STRING, 2, w!("Snap to top center"));
-    let _ = AppendMenuW(m, MF_STRING | if locked { MF_CHECKED } else { MF_UNCHECKED }, 3, w!("Lock position"));
-    let _ = AppendMenuW(m, MF_STRING, 4, if hidden { w!("Show notch") } else { w!("Hide notch") });
+    let _ = AppendMenuW(m, MF_STRING | check(info.locked), 3, w!("Lock position"));
+    let _ = AppendMenuW(
+        m,
+        MF_STRING,
+        4,
+        if info.hidden { w!("Show notch\tCtrl+Alt+N") } else { w!("Hide notch\tCtrl+Alt+N") },
+    );
+
+    // Strings must outlive the menu.
+    let mut labels: Vec<HSTRING> = Vec::new();
+    if info.players.len() > 1 {
+        if let Ok(pm) = CreatePopupMenu() {
+            let _ = AppendMenuW(pm, MF_STRING | check(info.following), 20, w!("Automatic"));
+            let _ = AppendMenuW(pm, MF_SEPARATOR, 0, None);
+            for (i, (app, name)) in info.players.iter().enumerate() {
+                labels.push(HSTRING::from(name.as_str()));
+                let on = !info.following && *app == info.current;
+                let _ = AppendMenuW(pm, MF_STRING | check(on), 100 + i, &labels[labels.len() - 1]);
+            }
+            let _ = AppendMenuW(m, MF_POPUP, pm.0 as usize, w!("Show player"));
+        }
+    }
+    if let Some(exe) = &info.last_exe {
+        labels.push(HSTRING::from(format!("Always hide over {exe}")));
+        let _ = AppendMenuW(m, MF_STRING | check(info.last_listed), 5, &labels[labels.len() - 1]);
+    }
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(m, MF_STRING, 9, w!("Quit"));
     let mut p = POINT::default();
@@ -380,7 +490,8 @@ unsafe fn show_menu(host: HWND) {
     // Run the menu outside of any app borrow so animations keep ticking.
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, None, host, None).0;
     let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(m);
+    let _ = DestroyMenu(m); // also destroys the submenu
+    drop(labels);
     with_app(|a| match cmd {
         1 => open_settings(a),
         2 => apply(a, Action::Snap),
@@ -391,10 +502,23 @@ unsafe fn show_menu(host: HWND) {
                 s.invalidate();
             }
         }
-        4 => {
-            a.notch.hidden ^= true;
-            refresh_notch(a);
-            a.notch.sync_shown();
+        4 => toggle_hidden(a),
+        5 => {
+            if let Some(exe) = info.last_exe.clone() {
+                if let Some(i) = a.cfg.hide_apps.iter().position(|e| *e == exe) {
+                    a.cfg.hide_apps.remove(i);
+                } else if a.cfg.hide_apps.len() < config::MAX_HIDE_APPS {
+                    a.cfg.hide_apps.push(exe);
+                }
+                a.cfg.save();
+                check_fullscreen(a);
+            }
+        }
+        20 => pick_player(a, None),
+        n @ 100..=199 => {
+            if let Some((app, _)) = info.players.get((n - 100) as usize) {
+                pick_player(a, Some(app.clone()));
+            }
         }
         9 => PostQuitMessage(0),
         _ => {}
@@ -402,6 +526,10 @@ unsafe fn show_menu(host: HWND) {
 }
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_HOTKEY && wp.0 as i32 == HOTKEY_TOGGLE {
+        with_app(toggle_hidden);
+        return LRESULT(0);
+    }
     if msg == WM_APP_TRAY {
         match (lp.0 & 0xffff) as u32 {
             WM_LBUTTONUP => {
@@ -468,6 +596,9 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_APP_FOREGROUND => {
             with_app(|a| {
+                if let Some((path, _)) = apps::foreground_app() {
+                    a.last_app = Some(path);
+                }
                 check_fullscreen(a);
                 // Re-check every 250 ms for 3 s while the new window settles.
                 a.fs_checks = 12;
@@ -521,14 +652,42 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let (x, y) = xy(lp);
             let _ = ReleaseCapture();
             with_app(|a| {
-                let (cmd, dragged) = a.notch.lbutton_up(x, y, &a.cfg);
-                if let Some(c) = cmd {
+                let click = a.notch.lbutton_up(x, y, &a.cfg);
+                if let Some(c) = click.cmd {
                     a.media.command(c);
                 }
-                if dragged {
+                if let Some(secs) = click.seek {
+                    a.media.seek(secs);
+                }
+                if click.focus {
+                    let app = a.notch.track.app.clone();
+                    apps::focus(&app);
+                }
+                if click.dragged {
                     a.cfg.save();
                 }
                 a.notch.kick();
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSEHWHEEL => {
+            // Sideways scroll (touchpads) over the notch: switch between players.
+            let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+            let (sx, sy) = xy(lp);
+            with_app(|a| {
+                let players = a.notch.track.players.clone();
+                if players.len() < 2 || !a.notch.hit_screen(&a.cfg, sx, sy) {
+                    return;
+                }
+                a.hwheel += delta;
+                if a.hwheel.abs() < WHEEL_DELTA as i32 {
+                    return;
+                }
+                let step: i32 = if a.hwheel > 0 { 1 } else { -1 };
+                a.hwheel = 0;
+                let cur = players.iter().position(|p| *p == a.notch.track.app).unwrap_or(0) as i32;
+                let next = (cur + step).rem_euclid(players.len() as i32) as usize;
+                pick_player(a, Some(players[next].clone()));
             });
             return LRESULT(0);
         }

@@ -25,9 +25,17 @@ pub struct Config {
     pub wave_timeline: bool,
     /// Scrolling over the notch changes the playing app's volume.
     pub scroll_volume: bool,
-    /// Step aside (hide, stop staying on top) while a fullscreen app covers the notch.
+    /// Step aside (hide, stop staying on top) while a fullscreen app or a game
+    /// covers the notch's screen.
     pub hide_fullscreen: bool,
+    /// Briefly expand when a new song starts.
+    pub peek_on_change: bool,
+    /// Lower-case exe names the notch always hides over (e.g. "fc26.exe").
+    pub hide_apps: Vec<String>,
 }
+
+/// Most apps the user can add to the "always hide over" list.
+pub const MAX_HIDE_APPS: usize = 32;
 
 impl Default for Config {
     fn default() -> Self {
@@ -47,6 +55,8 @@ impl Default for Config {
             wave_timeline: true,
             scroll_volume: true,
             hide_fullscreen: true,
+            peek_on_change: true,
+            hide_apps: Vec::new(),
         }
     }
 }
@@ -82,6 +92,15 @@ impl Config {
                 ("wave_timeline", _) => c.wave_timeline = b,
                 ("scroll_volume", _) => c.scroll_volume = b,
                 ("hide_fullscreen", _) => c.hide_fullscreen = b,
+                ("peek_on_change", _) => c.peek_on_change = b,
+                ("hide_apps", _) => {
+                    c.hide_apps = v
+                        .split('|')
+                        .map(|a| a.trim().to_lowercase())
+                        .filter(|a| a.ends_with(".exe") && a.len() <= 64 && !a.contains(['\\', '/', ':']))
+                        .take(MAX_HIDE_APPS)
+                        .collect()
+                }
                 _ => {}
             }
         }
@@ -95,10 +114,11 @@ impl Config {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let text = format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\nalbum_tint={}\nanimate_bars={}\nlocked={}\nidle_view={}\nwave_timeline={}\nscroll_volume={}\nhide_fullscreen={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\nalbum_tint={}\nanimate_bars={}\nlocked={}\nidle_view={}\nwave_timeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.album_tint),
-            b(self.animate_bars), b(self.locked), self.idle_view, b(self.wave_timeline), b(self.scroll_volume), b(self.hide_fullscreen)
+            b(self.animate_bars), b(self.locked), self.idle_view, b(self.wave_timeline), b(self.scroll_volume),
+            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|")
         );
         let _ = fs::write(p, text);
     }

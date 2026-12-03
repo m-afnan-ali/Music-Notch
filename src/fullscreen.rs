@@ -80,3 +80,48 @@ fn is_shell(hwnd: HWND) -> bool {
     let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
     matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
+
+/// Exe paths (lower-case) of the games Windows has recognized on this PC -
+/// the same list the Xbox Game Bar uses. Lets the notch step aside for games
+/// even when they run in a window.
+pub fn known_games() -> std::collections::HashSet<String> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::System::Registry::*;
+    let mut out = std::collections::HashSet::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"System\GameConfigStore\Children"), Some(0), KEY_READ, &mut key)
+            .is_err()
+        {
+            return out;
+        }
+        for i in 0..2000u32 {
+            let mut name = [0u16; 128];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                break;
+            }
+            let mut path = [0u16; 520];
+            let mut size = (path.len() * 2) as u32;
+            let ok = RegGetValueW(
+                key,
+                windows::core::PCWSTR(name.as_ptr()),
+                w!("MatchedExeFullPath"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(path.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+            .is_ok();
+            if ok {
+                let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                let p = String::from_utf16_lossy(&path[..end]).to_lowercase();
+                if !p.is_empty() {
+                    out.insert(p);
+                }
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}

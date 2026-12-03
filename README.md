@@ -35,10 +35,15 @@ Made by **[USRNME](https://github.com/m-afnan-ali)**
   - **Scroll** over the notch to turn the playing app's own volume up or down (its slider in the Windows Volume Mixer, so the rest of your PC isn't affected). A volume bar shows on the notch while you scroll.
   - **Click** the notch to play or pause when *Expand on hover* is off.
   - **Swipe** left or right to skip when *Lock position* is on and *Expand on hover* is off.
+  - **Drag the timeline** to jump anywhere in the song, and toggle **shuffle** and **repeat** from the expanded notch.
+  - **Click the cover** to bring the player to the front. A small badge on the cover shows which app is playing.
+  - **Ctrl+Alt+N** shows or hides the notch from anywhere.
+- **Peeks when the song changes**: the notch briefly opens to show the new cover and title, then tucks itself away.
+- **Switch players**: when more than one app is playing (say Spotify and a browser), pick which one the notch shows from the right-click menu, or scroll sideways on a touchpad.
 - **Reacts to real sound**: the bars follow your actual output level, read from Windows' own volume meter. No audio is recorded.
 - **Smooth, physical animations**: spring-based morphing, crossfades between songs, scrolling titles, and colors taken from the album art.
 - **Multi-monitor and high-DPI aware**: pick any display, and the notch stays crisp at any scaling.
-- **Stays out of your way**: it never steals focus, clicks pass straight through everything around the pill, and it steps aside for fullscreen games and videos.
+- **Stays out of your way**: it never steals focus, and clicks pass straight through everything around the pill. It steps aside for fullscreen games and videos, for games Windows recognizes even when they run in a window, and for any app you add with *Always hide over …* in the right-click menu.
 - **Single ~550 KB `.exe`**: no runtime to install, nothing else needed.
 
 ## Featherweight by design
@@ -98,7 +103,11 @@ Settings are saved to `%APPDATA%\MusicNotch\settings.ini`.
 | Scroll over the notch | Turn the playing app's volume up / down |
 | Click the notch | Play / pause (when hover-expand is off) |
 | Swipe left / right | Previous / next song (when locked with hover-expand off) |
-| Right-click the notch or tray icon | Settings, snap to center, lock, hide, quit |
+| Drag the timeline | Jump to that point in the song |
+| Click the cover (expanded) | Bring the playing app to the front |
+| Scroll sideways (touchpad) | Switch between players |
+| Ctrl+Alt+N | Show / hide the notch |
+| Right-click the notch or tray icon | Settings, snap to center, lock, hide, choose player, always hide over the current app, quit |
 | Left-click the tray icon | Open Settings |
 
 ## Security
@@ -114,7 +123,8 @@ Music Notch never connects to the internet and has no telemetry. It only reads w
 - **Nothing shows up for my player**: the player has to publish to the Windows media controls, the same panel that appears under the volume flyout. Most do. For browsers, the tab has to be playing.
 - **The cover is missing for a moment after skipping**: some players publish the new title before the new art. The notch keeps checking for a few seconds and fades the art in when it arrives.
 - **It disappeared**: right-click the tray icon and choose *Show notch*, or *Snap to top center*.
-- **A fullscreen game stutters, goes black or freezes**: make sure you're on v1.1.1 or newer and *Hide during fullscreen* is on (the default). The notch then steps aside while any fullscreen game or video covers its screen.
+- **A fullscreen game stutters, goes black or freezes**: make sure you're on v1.1.1 or newer and *Hide for games and fullscreen* is on (the default). The notch then steps aside while any fullscreen game or video covers its screen.
+- **The notch shows over a windowed game or another app**: switch to that app, right-click the tray icon and choose *Always hide over …*. Games that Windows' Game Bar recognizes are handled automatically.
 - **I want it even lighter**: turn off *Animated equalizer*. The notch then only redraws when something changes.
 
 ## Build from source

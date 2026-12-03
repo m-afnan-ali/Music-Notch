@@ -45,6 +45,8 @@ const EXP_TITLE_W: f32 = 200.0;
 const EXP_ARTIST_W: f32 = 200.0;
 /// Live level history (newest first) that feeds the visualizer.
 const HIST: usize = 64;
+/// How long the notch peeks open when a new song starts.
+const PEEK_SECS: f32 = 3.5;
 /// How long the song name shows before the visualizer takes over.
 const NAME_SECS: f32 = 4.0;
 const MARQUEE_GAP: f32 = 40.0;
@@ -82,6 +84,18 @@ pub enum Hud {
     Volume(f32),
     /// Play state after a click: true = now playing.
     Play(bool),
+}
+
+/// What a mouse click on the notch asks for.
+#[derive(Default)]
+pub struct Click {
+    pub cmd: Option<Cmd>,
+    /// A drag of the notch ended (save the new position).
+    pub dragged: bool,
+    /// Jump to this many seconds into the song.
+    pub seek: Option<f64>,
+    /// Bring the playing app's window to the front.
+    pub focus: bool,
 }
 
 struct Drag {
@@ -171,9 +185,20 @@ pub struct Notch {
     mouse: Option<(f32, f32)>,
     tracking: bool,
     pressed: Option<Cmd>,
+    pressed_cover: bool,
+    scrubbing: bool,
+    scrub_frac: f32,
+    cover_hit: Option<D2D_RECT_F>,
+    /// Timeline hit area plus the x range the playhead moves across.
+    timeline_hit: Option<(D2D_RECT_F, f32, f32)>,
+    peek_until: Option<Instant>,
+    // small icon of the playing app on the cover
+    badge_app: String,
+    badge_px: Option<(Vec<u8>, u32)>,
+    badge: Option<ID2D1Bitmap>,
     drag: Option<Drag>,
     pub dragging: bool,
-    buttons: Option<[D2D_RECT_F; 3]>,
+    buttons: Vec<(Cmd, D2D_RECT_F)>,
     pub hidden: bool,
     /// A fullscreen app covers our monitor: stay out of its way entirely.
     suppressed: bool,
@@ -253,9 +278,18 @@ impl Notch {
             mouse: None,
             tracking: false,
             pressed: None,
+            pressed_cover: false,
+            scrubbing: false,
+            scrub_frac: 0.0,
+            cover_hit: None,
+            timeline_hit: None,
+            peek_until: None,
+            badge_app: String::new(),
+            badge_px: None,
+            badge: None,
             drag: None,
             dragging: false,
-            buttons: None,
+            buttons: Vec::new(),
             hidden: false,
             suppressed: false,
             win_shown: false,
@@ -332,7 +366,8 @@ impl Notch {
     pub fn update_targets(&mut self, cfg: &Config) {
         let has = self.track.active;
         let hover = self.force_hover.unwrap_or(self.hover);
-        let exp = has && hover && cfg.expand_on_hover && !self.dragging;
+        let peeking = self.peek_until.is_some_and(|t| Instant::now() < t);
+        let exp = has && !self.dragging && ((hover && cfg.expand_on_hover) || peeking || self.scrubbing);
         self.presence.target = if has { 1.0 } else { 0.0 };
         self.expand.target = if exp { 1.0 } else { 0.0 };
         let (tw, th) = if exp {
@@ -399,6 +434,9 @@ impl Notch {
                 self.marquee_pause = 1.8;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
+                if cfg.peek_on_change && !self.suppressed && !self.hidden {
+                    self.peek_until = Some(Instant::now() + std::time::Duration::from_secs_f32(PEEK_SECS));
+                }
                 if let Some(f) = &self.fonts {
                     let sep = if t.artist.is_empty() { String::new() } else { format!("  ·  {}", t.artist) };
                     self.lay.title = gfx.layout(&t.title, &f.col_b, 4000.0, 40.0);
@@ -406,6 +444,11 @@ impl Notch {
                     self.lay.exp_title = gfx.layout(&t.title, &f.exp_title, EXP_TITLE_W, 30.0);
                     self.lay.exp_artist = gfx.layout(&t.artist, &f.exp_artist, EXP_ARTIST_W, 24.0);
                 }
+            }
+            if t.app != self.badge_app {
+                self.badge_app = t.app.clone();
+                self.badge_px = crate::apps::icon(&t.app, 32);
+                self.badge = None;
             }
             self.track = t;
             self.decode_cover(gfx, cfg);
@@ -490,6 +533,15 @@ impl Notch {
         }
 
         let mut slow = false;
+        if let Some(t) = self.peek_until {
+            if now >= t {
+                // Still pointing at it? Keep it open a little longer.
+                self.peek_until = if self.hover { Some(now + std::time::Duration::from_secs(1)) } else { None };
+                self.update_targets(cfg);
+            } else {
+                slow = true;
+            }
+        }
         if let Some(t) = self.hud_until {
             if now >= t {
                 self.hud_until = None;
@@ -684,6 +736,7 @@ impl Notch {
             if self.rt.is_none() {
                 self.rt = gfx.d2d.CreateDCRenderTarget(&rt_props(true)).ok();
                 self.brush = None;
+                self.badge = None;
                 self.cover = None;
                 self.prev_cover = None;
             }
@@ -694,6 +747,11 @@ impl Notch {
             if self.cover.is_none() {
                 if let Some((px, n)) = &self.cover_px {
                     self.cover = bitmap_from_pixels(&rt, px, *n);
+                }
+            }
+            if self.badge.is_none() {
+                if let Some((px, n)) = &self.badge_px {
+                    self.badge = bitmap_from_pixels(&rt, px, *n);
                 }
             }
             let (w, h) = self.size;
@@ -933,7 +991,9 @@ impl Notch {
                 rt.DrawGeometry(&geo, &b, 1.0 / self.k, None);
             }
         }
-        self.buttons = None;
+        self.buttons.clear();
+        self.cover_hit = None;
+        self.timeline_hit = None;
         if pres <= 0.01 && self.lay.title.is_none() {
             return;
         }
@@ -1043,28 +1103,35 @@ impl Notch {
             let gap = 4.0;
             let bx = right - (bs * 3.0 + gap * 2.0) + 4.0;
             let by = top + (64.0 - bs) / 2.0;
-            let mut btns = [D2D_RECT_F::default(); 3];
             for (i, cmd) in [Cmd::Prev, Cmd::Toggle, Cmd::Next].into_iter().enumerate() {
                 let br = rect(bx + i as f32 * (bs + gap), by, bs, bs);
-                btns[i] = br;
-                if let Some((mx, my)) = self.mouse {
-                    if contains(&br, mx, my) {
-                        let pressed = self.pressed.map(|p| p as u8) == Some(cmd as u8);
-                        b.SetColor(&hex(0xffffff, a_exp * if pressed { 0.28 } else { 0.16 }));
-                        rt.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: v2(br.left + bs / 2.0, br.top + bs / 2.0),
-                                radiusX: bs / 2.0,
-                                radiusY: bs / 2.0,
-                            },
-                            &b,
-                        );
-                    }
-                }
+                self.button_glow(rt, &b, cmd, br, a_exp);
                 b.SetColor(&hex(0xffffff, a_exp));
                 self.draw_icon(rt, gfx, &b, cmd, br);
+                self.buttons.push((cmd, br));
             }
-            self.buttons = Some(btns);
+            if a_exp > 0.5 {
+                self.cover_hit = Some(cover_r);
+            }
+            // Which app is playing: its icon on the cover's corner.
+            if let Some(badge) = &self.badge {
+                let bs2 = 18.0;
+                let br = rect(cover_r.right - bs2 + 4.0, cover_r.bottom - bs2 + 4.0, bs2, bs2);
+                b.SetColor(&hex(0x000000, a_exp));
+                rt.FillRoundedRectangle(
+                    &rr(
+                        D2D_RECT_F {
+                            left: br.left - 2.0,
+                            top: br.top - 2.0,
+                            right: br.right + 2.0,
+                            bottom: br.bottom + 2.0,
+                        },
+                        6.0,
+                    ),
+                    &b,
+                );
+                draw_bitmap_rounded(rt, badge, br, 4.0, a_exp);
+            }
             if hud > 0.002 {
                 let area = D2D_RECT_F { left: tx, top: top + 4.0, right: bx - 10.0, bottom: top + 54.0 };
                 self.draw_hud(rt, gfx, &b, area, a_exp * hud);
@@ -1073,17 +1140,39 @@ impl Notch {
             // timeline row
             let cy = r.bottom - 24.0 + slide * 0.5;
             let lx = r.left + 18.0;
+            // Shuffle and repeat sit at the two ends of the row, when supported.
+            let mut row_l = lx;
+            let mut row_r = right;
+            if let Some(on) = self.track.shuffle {
+                let br = rect(row_l - 3.0, cy - 11.0, 22.0, 22.0);
+                self.button_glow(rt, &b, Cmd::Shuffle, br, a_exp);
+                self.draw_shuffle(rt, gfx, &b, br, on, a_exp);
+                self.buttons.push((Cmd::Shuffle, br));
+                row_l += 26.0;
+            }
+            if let Some(mode) = self.track.repeat {
+                let br = rect(row_r - 19.0, cy - 11.0, 22.0, 22.0);
+                self.button_glow(rt, &b, Cmd::Repeat, br, a_exp);
+                self.draw_repeat(rt, gfx, &b, br, mode, a_exp);
+                self.buttons.push((Cmd::Repeat, br));
+                row_r -= 26.0;
+            }
             if self.track.dur > 0.0 {
-                let pos = self.track.position();
+                // While scrubbing, the knob and the time follow the mouse.
+                let pos = if self.scrubbing { self.scrub_frac as f64 * self.track.dur } else { self.track.position() };
                 b.SetColor(&hex(0xffffff, a_exp * 0.55));
                 if let Some(l) = gfx.layout(&fmt_time(pos), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(lx, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 if let Some(l) = gfx.layout(&fmt_time(self.track.dur), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(right - l.w, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_r - l.w, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
-                let (x0, x1) = (lx + 40.0, right - 40.0);
+                let (x0, x1) = (row_l + 40.0, row_r - 40.0);
                 let frac = (pos / self.track.dur) as f32;
+                if self.track.can_seek && a_exp > 0.5 {
+                    let hit = D2D_RECT_F { left: x0 - 8.0, top: cy - 14.0, right: x1 + 8.0, bottom: cy + 14.0 };
+                    self.timeline_hit = Some((hit, x0, x1));
+                }
                 if cfg.wave_timeline {
                     self.draw_hills(rt, gfx, &b, x0, x1, cy, frac, a_exp);
                 } else {
@@ -1098,7 +1187,7 @@ impl Notch {
                 let s = if self.track.playing { "Playing" } else { "Paused" };
                 if let Some(l) = gfx.layout(s, &f.small, 120.0, 20.0) {
                     b.SetColor(&hex(0xffffff, a_exp * 0.45));
-                    rt.DrawTextLayout(v2(lx, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
         }
@@ -1383,6 +1472,73 @@ impl Notch {
         self.pill_contains(cfg, lx, ly)
     }
 
+    /// Soft circle behind a button under the mouse (brighter while pressed).
+    unsafe fn button_glow(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, cmd: Cmd, br: D2D_RECT_F, a: f32) {
+        let Some((mx, my)) = self.mouse else { return };
+        if !contains(&br, mx, my) {
+            return;
+        }
+        let pressed = self.pressed == Some(cmd);
+        b.SetColor(&hex(0xffffff, a * if pressed { 0.28 } else { 0.16 }));
+        let r = (br.right - br.left) / 2.0;
+        rt.FillEllipse(&D2D1_ELLIPSE { point: v2(br.left + r, br.top + r), radiusX: r, radiusY: r }, b);
+    }
+
+    unsafe fn draw_shuffle(
+        &self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        br: D2D_RECT_F,
+        on: bool,
+        a: f32,
+    ) {
+        let color = if on { rgb(self.accent(), a) } else { hex(0xffffff, a * 0.5) };
+        b.SetColor(&color);
+        let (x, y) = (br.left + 4.0, br.top + 6.0);
+        // two crossing paths with arrowheads on the right
+        rt.DrawLine(v2(x, y), v2(x + 11.0, y + 10.0), b, 1.6, None);
+        rt.DrawLine(v2(x, y + 10.0), v2(x + 11.0, y), b, 1.6, None);
+        for ty in [y, y + 10.0] {
+            if let Some(g) = triangle(&gfx.d2d, v2(x + 11.0, ty - 3.0), v2(x + 15.0, ty), v2(x + 11.0, ty + 3.0)) {
+                rt.FillGeometry(&g, b, None);
+            }
+        }
+    }
+
+    unsafe fn draw_repeat(
+        &self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        br: D2D_RECT_F,
+        mode: u8,
+        a: f32,
+    ) {
+        let color = if mode > 0 { rgb(self.accent(), a) } else { hex(0xffffff, a * 0.5) };
+        b.SetColor(&color);
+        let loop_r =
+            D2D_RECT_F { left: br.left + 4.0, top: br.top + 6.0, right: br.right - 4.0, bottom: br.bottom - 6.0 };
+        rt.DrawRoundedRectangle(&rr(loop_r, 3.5), b, 1.6, None);
+        // arrow on the top edge, pointing right
+        let tx = loop_r.left + 9.0;
+        if let Some(g) =
+            triangle(&gfx.d2d, v2(tx, loop_r.top - 3.0), v2(tx + 4.0, loop_r.top), v2(tx, loop_r.top + 3.0))
+        {
+            rt.FillGeometry(&g, b, None);
+        }
+        if mode == 1 {
+            // repeat one song: a small "1" in the middle
+            if let Some(f) = self.fonts.as_ref() {
+                if let Some(l) = gfx.layout("1", &f.small, 20.0, 20.0) {
+                    let cx = (loop_r.left + loop_r.right) / 2.0;
+                    let cy = (loop_r.top + loop_r.bottom) / 2.0;
+                    rt.DrawTextLayout(v2(cx - l.w / 2.0, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+        }
+    }
+
     unsafe fn draw_eq(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, alpha: f32) {
         b.SetColor(&rgb(self.accent(), alpha));
         let n = 4;
@@ -1494,8 +1650,17 @@ impl Notch {
     }
 
     fn btn_at(&self, x: f32, y: f32) -> Option<Cmd> {
-        let b = self.buttons?;
-        [Cmd::Prev, Cmd::Toggle, Cmd::Next].into_iter().zip(b).find(|(_, r)| contains(r, x, y)).map(|(c, _)| c)
+        self.buttons.iter().find(|(_, r)| contains(r, x, y)).map(|(c, _)| *c)
+    }
+
+    fn over_cover(&self, x: f32, y: f32) -> bool {
+        self.cover_hit.is_some_and(|r| contains(&r, x, y))
+    }
+
+    /// Where on the timeline (0..1) a point is, if it's over the timeline.
+    fn timeline_frac(&self, x: f32, y: f32, anywhere: bool) -> Option<f32> {
+        let (hit, x0, x1) = self.timeline_hit?;
+        (anywhere || contains(&hit, x, y)).then(|| ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0))
     }
 
     fn logical(&self, x: i32, y: i32) -> (f32, f32) {
@@ -1503,7 +1668,9 @@ impl Notch {
     }
 
     pub fn over_button(&self) -> bool {
-        self.mouse.is_some_and(|(x, y)| self.btn_at(x, y).is_some())
+        self.mouse.is_some_and(|(x, y)| {
+            self.btn_at(x, y).is_some() || self.over_cover(x, y) || self.timeline_frac(x, y, false).is_some()
+        })
     }
 
     fn set_hover(&mut self, want: bool) {
@@ -1530,6 +1697,13 @@ impl Notch {
             }
             self.tracking = true;
         }
+        if self.scrubbing {
+            if let Some(f) = self.timeline_frac(lx, ly, true) {
+                self.scrub_frac = f;
+            }
+            self.kick();
+            return;
+        }
         let inside = self.pill_contains(cfg, lx, ly);
         self.set_hover(inside);
         if self.expand.value > 0.3 {
@@ -1540,7 +1714,7 @@ impl Notch {
     pub fn mouse_leave(&mut self) {
         self.tracking = false;
         self.mouse = None;
-        if !self.dragging {
+        if !self.dragging && !self.scrubbing {
             self.set_hover(false);
         }
         self.kick();
@@ -1562,6 +1736,13 @@ impl Notch {
     pub fn lbutton_down(&mut self, x: i32, y: i32, cfg: &Config) {
         let (lx, ly) = self.logical(x, y);
         self.pressed = self.btn_at(lx, ly);
+        self.pressed_cover = self.pressed.is_none() && self.over_cover(lx, ly);
+        if self.pressed.is_none() && !self.pressed_cover {
+            if let Some(f) = self.timeline_frac(lx, ly, false) {
+                self.scrubbing = true;
+                self.scrub_frac = f;
+            }
+        }
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
@@ -1570,22 +1751,36 @@ impl Notch {
         self.kick();
     }
 
-    /// Returns the command to run (if a button was clicked) and whether a drag ended.
-    pub fn lbutton_up(&mut self, x: i32, y: i32, cfg: &Config) -> (Option<Cmd>, bool) {
+    /// What a click asked for: a command, a seek, focusing the player, or the end of a drag.
+    pub fn lbutton_up(&mut self, x: i32, y: i32, cfg: &Config) -> Click {
         let (lx, ly) = self.logical(x, y);
+        let mut out = Click::default();
         let mut cmd = None;
         if let Some(p) = self.pressed.take() {
-            let hit = self.btn_at(lx, ly);
-            if hit.map(|h| h as u8) == Some(p as u8) {
+            if self.btn_at(lx, ly) == Some(p) {
                 cmd = Some(p);
-                if matches!(p, Cmd::Toggle) {
-                    // Optimistic UI - Windows confirms a moment later.
-                    let pos = self.track.position();
-                    self.track.pos = pos;
-                    self.track.at = Some(Instant::now());
-                    self.track.playing = !self.track.playing;
+                // Optimistic UI - Windows confirms a moment later.
+                match p {
+                    Cmd::Toggle => {
+                        let pos = self.track.position();
+                        self.track.pos = pos;
+                        self.track.at = Some(Instant::now());
+                        self.track.playing = !self.track.playing;
+                    }
+                    Cmd::Shuffle => self.track.shuffle = self.track.shuffle.map(|on| !on),
+                    Cmd::Repeat => self.track.repeat = self.track.repeat.map(|m| [2, 0, 1][m.min(2) as usize]),
+                    _ => {}
                 }
             }
+        }
+        if std::mem::take(&mut self.pressed_cover) && self.over_cover(lx, ly) && !self.dragging {
+            out.focus = true;
+        }
+        if std::mem::take(&mut self.scrubbing) && self.track.dur > 0.0 {
+            let secs = self.scrub_frac as f64 * self.track.dur;
+            out.seek = Some(secs);
+            self.track.pos = secs;
+            self.track.at = Some(Instant::now());
         }
         let swiped = self.swiping;
         if self.swiping {
@@ -1600,7 +1795,7 @@ impl Notch {
         }
         let dragged = self.dragging;
         // A plain click on a notch that doesn't expand toggles play/pause.
-        let clicked = self.drag.is_some() && !dragged && !swiped && cmd.is_none();
+        let clicked = self.drag.is_some() && !dragged && !swiped && cmd.is_none() && !out.focus && out.seek.is_none();
         if clicked && !cfg.expand_on_hover && self.track.active && self.pill_contains(cfg, lx, ly) {
             cmd = Some(Cmd::Toggle);
             let pos = self.track.position();
@@ -1612,7 +1807,9 @@ impl Notch {
         self.drag = None;
         self.dragging = false;
         self.update_targets(cfg);
-        (cmd, dragged)
+        out.cmd = cmd;
+        out.dragged = dragged;
+        out
     }
 
     /// Moves the notch while dragging. Returns true when the config changed.
@@ -1625,7 +1822,8 @@ impl Notch {
         let (dx, dy) = (cur.x - d_cursor.x, cur.y - d_cursor.y);
         // Locked + no hover-expand: a horizontal drag skips tracks instead.
         let swipe_mode = cfg.locked && !cfg.expand_on_hover && self.track.active;
-        if swipe_mode && self.pressed.is_none() && (self.swiping || dx.abs() + dy.abs() > 5) {
+        let busy = self.pressed.is_some() || self.pressed_cover || self.scrubbing;
+        if swipe_mode && !busy && (self.swiping || dx.abs() + dy.abs() > 5) {
             self.swiping = true;
             self.swipe_dx = dx as f32 / self.k;
             let v = (self.swipe_dx * 0.5).clamp(-28.0, 28.0);
@@ -1634,7 +1832,7 @@ impl Notch {
             return false;
         }
         if !self.dragging {
-            if cfg.locked || self.pressed.is_some() || dx.abs() + dy.abs() <= 5 {
+            if cfg.locked || busy || dx.abs() + dy.abs() <= 5 {
                 return false;
             }
             self.dragging = true;
@@ -1689,6 +1887,10 @@ impl Notch {
             thumb: None,
             thumb_id: 0,
             app: String::new(),
+            can_seek: true,
+            shuffle: Some(false),
+            repeat: Some(2),
+            ..Default::default()
         };
         self.on_media(gfx, cfg, t);
         let n = 168u32;

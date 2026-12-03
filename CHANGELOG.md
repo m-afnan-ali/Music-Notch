@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Peek on song change**: the notch briefly expands to show the new cover and title, then tucks away. It stays open while the mouse is on it, and works even with *Expand on hover* off. A *Peek when the song changes* setting is on by default.
+- **Seek**: drag the expanded timeline to jump anywhere in the song (when the player supports it).
+- **Shuffle and repeat** buttons at the ends of the timeline row, for players that support them. Repeat cycles off → all → one song.
+- **Which app is playing**: the app's icon is shown as a small badge on the cover, and clicking the cover brings that app to the front.
+- **Switch players**: when several apps are playing, choose which one the notch shows from *Show player* in the right-click menu, or scroll sideways on a touchpad. *Automatic* follows Windows' choice.
+- **Game hiding**: besides fullscreen apps, the notch now steps aside for games Windows recognizes (the Game Bar's list) even when they run in a window, and for any app added with *Always hide over …* in the right-click menu.
+- **Ctrl+Alt+N** shows or hides the notch.
+
+### Changed
+- *Hide during fullscreen* is now *Hide for games and fullscreen*.
+
 ## [1.1.2] - 2026-12-03
 
 ### Security
