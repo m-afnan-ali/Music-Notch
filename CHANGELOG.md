@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-10
+
+### Added
+- **Hover controls** (when *Expand on hover* is off): hovering turns the song name into a track slider with elapsed and total time, and shuffle, repeat and play/pause pop out at its sides, spaced apart. The bar stays slim and only grows a little longer. The buttons only respond once they have fully appeared, to prevent accidental clicks.
+- **Click the cover** in any state to open the player. Clicking was only possible in the expanded view before.
+- **Mute** by middle-clicking the notch or clicking the visualizer, with a "Muted" / "Sound on" confirmation.
+- **Welcome tour**: a five-step introduction on the first launch after a new install. Replay it from the tray menu or Settings → About. Existing installs aren't interrupted.
+- **New app icon**: the notch playing a record, with a tonearm reaching out of it.
+- **Redesigned settings**: a sidebar with General, Appearance, Position, Controls and About pages; settings grouped into cards with plain descriptions and On/Off labels; a list of every gesture and shortcut; app info and links on the About page.
+
+### Changed
+- Click versus drag: pressing a button, the cover or the visualizer and then moving the mouse now drags the notch (or swipes when locked) instead of clicking.
+- With *Expand on hover* off, clicking empty space no longer toggles play/pause. Use the hover play button instead.
+- **Smoother animation**: transitions now run at 60 fps, timed to the display's refresh (they were limited to about 32 fps by the Windows timer). The always-running bars and scrolling title stay at 30 fps, so CPU use is unchanged.
+- Animations stop as soon as further movement would be invisible, so the notch goes idle sooner.
+
 ## [1.2.0] - 2026-12-03
 
 ### Added

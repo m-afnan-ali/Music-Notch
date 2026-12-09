@@ -15,6 +15,7 @@ use windows::{
         DirectWrite::*,
         Dwm::*,
         Gdi::InvalidateRect,
+        Imaging::*,
     },
     Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
     Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
@@ -28,16 +29,23 @@ use crate::{
 };
 
 pub const CLASS: PCWSTR = w!("MusicNotchSettings");
-pub const W: f32 = 740.0;
-pub const H: f32 = 600.0;
+pub const W: f32 = 780.0;
+pub const H: f32 = 560.0;
 const T_ANIM: usize = 1;
 
-const BG: u32 = 0x141416;
-const CARD: u32 = 0x1c1c20;
-const LINE: u32 = 0x2a2a30;
-const TEXT: u32 = 0xececf0;
-const SUB: u32 = 0x8a8a96;
-const ACCENT: u32 = 0x4c8dff;
+const SIDE_W: f32 = 212.0;
+const CX: f32 = SIDE_W + 32.0;
+const CW: f32 = W - CX - 32.0;
+
+const BG: u32 = 0x111113;
+const SIDE: u32 = 0x18181b;
+const CARD: u32 = 0x1a1a1e;
+const CARD_HOT: u32 = 0x202025;
+const LINE: u32 = 0x26262c;
+const TEXT: u32 = 0xededf0;
+const SUB: u32 = 0x8f8f99;
+const ACCENT: u32 = 0xff6a55;
+const DANGER: u32 = 0xff7a72;
 const AUTHOR_CREDIT: &str = "by USRNME";
 pub const AUTHOR_URL: &str = "https://github.com/m-afnan-ali/Music-Notch";
 
@@ -51,6 +59,7 @@ pub enum Sl {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
+    Nav(usize),
     Seg(i32),
     View(i32),
     Timeline(i32),
@@ -61,6 +70,7 @@ pub enum Hit {
     MonNext,
     Quit,
     Credit,
+    Tour,
 }
 
 pub enum Action {
@@ -74,25 +84,46 @@ pub enum Action {
     Monitor(i32),
     Quit,
     OpenAuthor,
+    Tour,
 }
 
+/// Switch labels and descriptions, by the index `toggle_value` and `main` use.
 const TOGGLES: [(&str, &str); 9] = [
-    ("Expand on hover", "Off: click the notch to play or pause"),
-    ("Hide when nothing is playing", "Fade out completely when idle"),
-    ("Tint with album colors", "Equalizer and progress take the cover's color"),
-    ("Animated equalizer", "Turn off for the lowest possible CPU use"),
-    ("Lock position", "With hover off, swipe left/right to skip"),
-    ("Scroll to change volume", "Scroll over the notch to set the app's volume"),
-    ("Hide for games and fullscreen", "Step aside while you play or watch fullscreen"),
-    ("Peek when the song changes", "Briefly show the cover and title of a new song"),
-    ("Start with Windows", "Launch quietly when you sign in"),
+    ("Expand on hover", "When off, hovering shows compact controls instead"),
+    ("Hide when nothing is playing", "The notch disappears until media starts"),
+    ("Album colors", "Tint the equalizer and progress bar from the artwork"),
+    ("Animated equalizer", "Turn off to use the least CPU"),
+    ("Lock position", "Prevents dragging the notch by accident"),
+    ("Scroll for volume", "Scroll over the notch to change the player's volume"),
+    ("Hide during games and full screen", "Stays out of the way of full-screen apps"),
+    ("Peek on track change", "Briefly shows the title of the new song"),
+    ("Start with Windows", "Opens Music Notch when you sign in"),
+];
+
+/// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.
+const PAGES: [(&str, &str); 5] = [
+    ("General", "\u{E713}"),
+    ("Appearance", "\u{E790}"),
+    ("Position", "\u{E7F4}"),
+    ("Controls", "\u{E962}"),
+    ("About", "\u{E946}"),
+];
+
+const SHORTCUTS: [(&str, &str); 5] = [
+    ("Open the player", "Click the album art"),
+    ("Mute or unmute", "Middle-click, or click the visualizer"),
+    ("Switch between players", "Scroll sideways"),
+    ("Skip tracks", "Swipe sideways while locked"),
+    ("Show or hide the notch", "Ctrl + Alt + N"),
 ];
 
 struct Fonts {
     title: IDWriteTextFormat,
+    brand: IDWriteTextFormat,
+    head: IDWriteTextFormat,
     body: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    label: IDWriteTextFormat,
+    icons: IDWriteTextFormat,
 }
 
 pub struct SettingsWin {
@@ -100,12 +131,16 @@ pub struct SettingsWin {
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fonts: Option<Fonts>,
+    /// The app icon, made for one render target (keyed by its pointer).
+    icon: Option<(usize, ID2D1Bitmap)>,
     k: f32,
     hits: Vec<(Hit, D2D_RECT_F)>,
     tracks: [D2D_RECT_F; 4],
     hover: Option<Hit>,
     pressed: Option<Hit>,
     active: Option<Sl>,
+    page: usize,
+    nav: Spring,
     seg: Spring,
     seg_view: Spring,
     seg_tl: Spring,
@@ -144,12 +179,15 @@ impl SettingsWin {
             rt: None,
             brush: None,
             fonts: None,
+            icon: None,
             k,
             hits: Vec::new(),
             tracks: [D2D_RECT_F::default(); 4],
             hover: None,
             pressed: None,
             active: None,
+            page: 0,
+            nav: Spring::new(0.0, 320.0),
             seg: Spring::new(cfg.anchor as f32, 260.0),
             seg_view: Spring::new(cfg.idle_view as f32, 260.0),
             seg_tl: Spring::new(if cfg.wave_timeline { 0.0 } else { 1.0 }, 260.0),
@@ -176,7 +214,7 @@ impl SettingsWin {
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 CLASS,
-                w!("Music Notch"),
+                w!("Music Notch Settings"),
                 style,
                 x,
                 y.max(wa.top),
@@ -190,7 +228,7 @@ impl SettingsWin {
             .ok()?;
             let dark = BOOL(1);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-            let caption = COLORREF(0x161414); // BGR of #141416
+            let caption = COLORREF(0x1b1818); // BGR of the sidebar color
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4);
             let s = Self::blank(hwnd, cfg, GetDpiForWindow(hwnd) as f32 / 96.0);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -202,6 +240,12 @@ impl SettingsWin {
     /// Offscreen instance used for README screenshots.
     pub fn headless(cfg: &Config) -> Self {
         Self::blank(HWND::default(), cfg, 2.0)
+    }
+
+    /// Shows a page right away (screenshot mode).
+    pub fn show_page(&mut self, page: usize) {
+        self.page = page.min(PAGES.len() - 1);
+        self.nav.reset(self.page as f32, self.page as f32);
     }
 
     /// Overrides the "Start with Windows" state (and its switch position).
@@ -241,6 +285,7 @@ impl SettingsWin {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        self.icon = None;
         self.resize();
     }
 
@@ -259,10 +304,12 @@ impl SettingsWin {
         if self.fonts.is_none() {
             let f = || -> Result<Fonts> {
                 Ok(Fonts {
-                    title: gfx.format(20.0, true, false)?,
-                    body: gfx.format(13.0, false, true)?,
-                    small: gfx.format(11.5, false, true)?,
-                    label: gfx.format(11.0, true, false)?,
+                    title: gfx.format(26.0, true, false)?,
+                    brand: gfx.format(14.5, true, false)?,
+                    head: gfx.format(13.0, true, false)?,
+                    body: gfx.format(14.0, false, true)?,
+                    small: gfx.format(12.0, false, true)?,
+                    icons: gfx.icon_format(16.0)?,
                 })
             };
             self.fonts = f().ok();
@@ -281,6 +328,7 @@ impl SettingsWin {
                 };
                 self.rt = gfx.d2d.CreateHwndRenderTarget(&rt_props(true), &hp).ok();
                 self.brush = None;
+                self.icon = None;
             }
             let Some(rt) = self.rt.clone() else { return };
             if self.brush.is_none() {
@@ -307,24 +355,22 @@ impl SettingsWin {
     pub fn save_png(&mut self, gfx: &Gfx, cfg: &Config, path: &str) -> Result<()> {
         unsafe {
             let (w, h) = ((W * self.k) as u32, (H * self.k) as u32);
-            let bmp = gfx.wic.CreateBitmap(
-                w,
-                h,
-                &windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppPBGRA,
-                windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad,
-            )?;
+            let bmp = gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
             let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))?;
             let b = rt.CreateSolidColorBrush(&hex(0, 1.0), None)?;
+            self.icon = None;
             rt.BeginDraw();
             rt.SetTransform(&scale(self.k));
             self.draw(&rt, &b, gfx, cfg);
             rt.EndDraw(None, None)?;
+            self.icon = None;
             gfx.save_source(&bmp.cast()?, w, h, path)
         }
     }
 
     fn animating(&self) -> bool {
-        !self.seg.settled()
+        !self.nav.settled()
+            || !self.seg.settled()
             || !self.seg_view.settled()
             || !self.seg_tl.settled()
             || self.tog.iter().any(|t| !t.settled())
@@ -334,6 +380,7 @@ impl SettingsWin {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
+        self.nav.step(dt);
         self.seg.step(dt);
         self.seg_view.step(dt);
         self.seg_tl.step(dt);
@@ -371,12 +418,122 @@ impl SettingsWin {
         }
     }
 
-    unsafe fn card(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F) {
+    fn font(&self, pick: fn(&Fonts) -> &IDWriteTextFormat) -> Option<IDWriteTextFormat> {
+        self.fonts.as_ref().map(|f| pick(f).clone())
+    }
+
+    /// The app icon, cached for this render target.
+    unsafe fn app_icon(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, px: i32) -> Option<ID2D1Bitmap> {
+        let key = rt.as_raw() as usize;
+        if let Some((k, bmp)) = &self.icon {
+            if *k == key {
+                return Some(bmp.clone());
+            }
+        }
+        let bmp = gfx.icon_bitmap(rt, px)?;
+        self.icon = Some((key, bmp.clone()));
+        Some(bmp)
+    }
+
+    /// A card holding rows of the given heights; returns each row's rectangle.
+    unsafe fn card(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, y: f32, rows: &[f32]) -> Vec<D2D_RECT_F> {
+        let total: f32 = rows.iter().sum();
+        let r = rect(CX, y, CW, total);
         b.SetColor(&hex(CARD, 1.0));
-        rt.FillRoundedRectangle(&rr(r, 12.0), b);
+        rt.FillRoundedRectangle(&rr(r, 8.0), b);
+        let mut out = Vec::with_capacity(rows.len());
+        let mut top = y;
+        for (i, h) in rows.iter().enumerate() {
+            let row = rect(CX, top, CW, *h);
+            if i > 0 {
+                b.SetColor(&hex(LINE, 1.0));
+                rt.FillRectangle(&rect(CX + 16.0, top, CW - 32.0, 1.0), b);
+            }
+            out.push(row);
+            top += h;
+        }
         b.SetColor(&hex(LINE, 1.0));
         let inset = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
-        rt.DrawRoundedRectangle(&rr(inset, 12.0), b, 1.0, None);
+        rt.DrawRoundedRectangle(&rr(inset, 8.0), b, 1.0, None);
+        out
+    }
+
+    /// Group heading above a card; returns where the card starts.
+    unsafe fn heading(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, title: &str, y: f32) -> f32 {
+        if let Some(f) = self.font(|f| &f.head) {
+            self.text(rt, gfx, b, &f, title, rect(CX + 2.0, y, CW, 20.0), TEXT, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        y + 28.0
+    }
+
+    /// Label (and optional description) on the left of a row.
+    unsafe fn row_label(
+        &self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        row: D2D_RECT_F,
+        label: &str,
+        desc: &str,
+        width: f32,
+    ) {
+        let (Some(body), Some(small)) = (self.font(|f| &f.body), self.font(|f| &f.small)) else { return };
+        let x = row.left + 18.0;
+        if desc.is_empty() {
+            self.text(rt, gfx, b, &body, label, rect(x, row.top, width, row.bottom - row.top), TEXT, 1.0, LEAD);
+        } else {
+            let cy = (row.top + row.bottom) / 2.0;
+            self.text(rt, gfx, b, &body, label, rect(x, cy - 20.0, width, 20.0), TEXT, 1.0, LEAD);
+            self.text(rt, gfx, b, &small, desc, rect(x, cy + 1.0, width, 18.0), SUB, 1.0, LEAD);
+        }
+    }
+
+    /// A full switch row: label, description, "On"/"Off" and the switch.
+    unsafe fn switch_row(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        cfg: &Config,
+        i: usize,
+        row: D2D_RECT_F,
+    ) {
+        let (name, desc) = TOGGLES[i];
+        if self.hover == Some(Hit::Toggle(i)) {
+            b.SetColor(&hex(CARD_HOT, 1.0));
+            let hr = D2D_RECT_F {
+                left: row.left + 1.0,
+                top: row.top + 1.0,
+                right: row.right - 1.0,
+                bottom: row.bottom - 1.0,
+            };
+            rt.FillRoundedRectangle(&rr(hr, 7.0), b);
+        }
+        self.row_label(rt, gfx, b, row, name, desc, CW - 150.0);
+        let on = toggle_value(cfg, self.startup, i);
+        self.tog[i].target = if on { 1.0 } else { 0.0 };
+        let t = self.tog[i].value.clamp(0.0, 1.0);
+        let cy = (row.top + row.bottom) / 2.0;
+        let sw = rect(row.right - 18.0 - 40.0, cy - 10.0, 40.0, 20.0);
+        if let Some(small) = self.font(|f| &f.body) {
+            let label = if on { "On" } else { "Off" };
+            self.text(rt, gfx, b, &small, label, rect(sw.left - 52.0, cy - 10.0, 42.0, 20.0), SUB, 1.0, TRAIL);
+        }
+        let hot = self.hover == Some(Hit::Toggle(i));
+        // off: outlined track with a grey knob; on: filled accent with a white knob
+        b.SetColor(&hex(mix(if hot { 0x2a2a30 } else { 0x222227 }, ACCENT, t), 1.0));
+        rt.FillRoundedRectangle(&rr(sw, 10.0), b);
+        if t < 0.999 {
+            b.SetColor(&hex(0x8a8a94, 1.0 - t));
+            let inset =
+                D2D_RECT_F { left: sw.left + 0.5, top: sw.top + 0.5, right: sw.right - 0.5, bottom: sw.bottom - 0.5 };
+            rt.DrawRoundedRectangle(&rr(inset, 9.5), b, 1.0, None);
+        }
+        let kr = if hot { 6.0 } else { 5.5 } + t * 0.5;
+        let kx = lerp(sw.left + 10.0, sw.right - 10.0, self.tog[i].value);
+        b.SetColor(&hex(mix(0xc8c8d0, 0xffffff, t), 1.0));
+        rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: kr, radiusY: kr }, b);
+        self.hits.push((Hit::Toggle(i), row));
     }
 
     unsafe fn button(
@@ -393,53 +550,59 @@ impl SettingsWin {
         let down = hov && self.pressed == Some(hit);
         b.SetColor(&hex(
             if down {
-                0x34343c
+                0x2e2e35
             } else if hov {
-                0x2c2c33
+                0x2a2a30
             } else {
                 0x242429
             },
             1.0,
         ));
-        rt.FillRoundedRectangle(&rr(r, 8.0), b);
-        b.SetColor(&hex(0x34343b, 1.0));
+        rt.FillRoundedRectangle(&rr(r, 6.0), b);
+        b.SetColor(&hex(0x313138, 1.0));
         let inset = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
-        rt.DrawRoundedRectangle(&rr(inset, 8.0), b, 1.0, None);
-        if let Some(f) = &self.fonts {
-            self.text(rt, gfx, b, &f.body, label, r, color, 1.0, DWRITE_TEXT_ALIGNMENT_CENTER);
+        rt.DrawRoundedRectangle(&rr(inset, 6.0), b, 1.0, None);
+        if let Some(f) = self.font(|f| &f.body) {
+            self.text(rt, gfx, b, &f, label, r, color, 1.0, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         self.hits.push((hit, r));
     }
 
-    /// A pill-shaped segmented control with a sliding (spring-animated) highlight.
+    /// A segmented control with a sliding (spring-animated) selection.
     unsafe fn segmented(
         &mut self,
         rt: &ID2D1RenderTarget,
         gfx: &Gfx,
         b: &ID2D1SolidColorBrush,
-        font: &IDWriteTextFormat,
         seg: D2D_RECT_F,
         options: &[&str],
         value: f32,
         hit: fn(i32) -> Hit,
     ) {
+        let Some(font) = self.font(|f| &f.small) else { return };
         let (w, h) = (seg.right - seg.left, seg.bottom - seg.top);
-        b.SetColor(&hex(0x26262c, 1.0));
-        rt.FillRoundedRectangle(&rr(seg, 9.0), b);
+        b.SetColor(&hex(0x141417, 1.0));
+        rt.FillRoundedRectangle(&rr(seg, 7.0), b);
+        b.SetColor(&hex(LINE, 1.0));
+        let inset =
+            D2D_RECT_F { left: seg.left + 0.5, top: seg.top + 0.5, right: seg.right - 0.5, bottom: seg.bottom - 0.5 };
+        rt.DrawRoundedRectangle(&rr(inset, 7.0), b, 1.0, None);
         let n = options.len() as f32;
         let sw = (w - 6.0) / n;
-        b.SetColor(&hex(TEXT, 1.0));
-        rt.FillRoundedRectangle(&rr(rect(seg.left + 3.0 + value * sw, seg.top + 3.0, sw, h - 6.0), 7.0), b);
+        let sel = rect(seg.left + 3.0 + value * sw, seg.top + 3.0, sw, h - 6.0);
+        b.SetColor(&hex(0x313138, 1.0));
+        rt.FillRoundedRectangle(&rr(sel, 5.0), b);
         for (i, name) in options.iter().enumerate() {
             let r = rect(seg.left + 3.0 + i as f32 * sw, seg.top, sw, h);
-            let sel = (1.0 - (value - i as f32).abs()).clamp(0.0, 1.0);
-            let c = mix(0xc4c4cc, 0x111114, sel);
-            let a = if self.hover == Some(hit(i as i32)) && sel < 0.5 { 1.0 } else { 0.92 };
-            self.text(rt, gfx, b, font, name, r, c, a, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let on = (1.0 - (value - i as f32).abs()).clamp(0.0, 1.0);
+            let hot = self.hover == Some(hit(i as i32));
+            let c = mix(if hot { 0xc4c4cc } else { SUB }, TEXT, on);
+            self.text(rt, gfx, b, &font, name, r, c, 1.0, DWRITE_TEXT_ALIGNMENT_CENTER);
             self.hits.push((hit(i as i32), r));
         }
     }
 
+    /// A slider on the right of a row, with its value next to it.
     unsafe fn slider(
         &mut self,
         rt: &ID2D1RenderTarget,
@@ -448,37 +611,21 @@ impl SettingsWin {
         cfg: &Config,
         sl: Sl,
         row: D2D_RECT_F,
-        label: &str,
     ) {
         let (lo, hi) = self.range(cfg, sl);
         let v = slider_value(cfg, sl);
-        let unit = if matches!(sl, Sl::X | Sl::Y) { "px" } else { "%" };
-        let Some(f) = &self.fonts else { return };
-        let (f_body, f_small) = (f.body.clone(), f.small.clone());
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_body,
-            label,
-            D2D_RECT_F { right: row.left + 96.0, ..row },
-            TEXT,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            &format!("{v}{unit}"),
-            D2D_RECT_F { left: row.right - 56.0, ..row },
-            SUB,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-        );
+        let unit = if matches!(sl, Sl::X | Sl::Y) { " px" } else { "%" };
         let cy = (row.top + row.bottom) / 2.0;
-        let tr = D2D_RECT_F { left: row.left + 104.0, top: cy - 2.0, right: row.right - 66.0, bottom: cy + 2.0 };
+        if let Some(f) = self.font(|f| &f.body) {
+            let vr = rect(row.right - 18.0 - 64.0, cy - 10.0, 64.0, 20.0);
+            self.text(rt, gfx, b, &f, &format!("{v}{unit}"), vr, SUB, 1.0, TRAIL);
+        }
+        let tr = D2D_RECT_F {
+            left: row.right - 18.0 - 64.0 - 16.0 - 200.0,
+            top: cy - 2.0,
+            right: row.right - 18.0 - 64.0 - 16.0,
+            bottom: cy + 2.0,
+        };
         let frac = if hi > lo { (v - lo) as f32 / (hi - lo) as f32 } else { 0.0 }.clamp(0.0, 1.0);
         let kx = lerp(tr.left, tr.right, frac);
         b.SetColor(&hex(0x34343b, 1.0));
@@ -486,262 +633,285 @@ impl SettingsWin {
         b.SetColor(&hex(ACCENT, 1.0));
         rt.FillRoundedRectangle(&rr(D2D_RECT_F { right: kx, ..tr }, 2.0), b);
         let big = self.hover == Some(Hit::Slider(sl)) || self.active == Some(sl);
-        let kr = if big { 8.0 } else { 7.0 };
-        b.SetColor(&hex(0xffffff, 1.0));
+        // Windows-style thumb: a ring with an accent center
+        b.SetColor(&hex(0x2a2a30, 1.0));
+        rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: 10.0, radiusY: 10.0 }, b);
+        b.SetColor(&hex(0x3a3a42, 1.0));
+        rt.DrawEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: 9.5, radiusY: 9.5 }, b, 1.0, None);
+        let kr = if big { 6.5 } else { 5.0 };
+        b.SetColor(&hex(ACCENT, 1.0));
         rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: kr, radiusY: kr }, b);
-        let idx = sl as usize;
-        self.tracks[idx] = tr;
+        self.tracks[sl as usize] = tr;
         self.hits.push((
             Hit::Slider(sl),
-            D2D_RECT_F { left: tr.left - 10.0, top: row.top, right: tr.right + 10.0, bottom: row.bottom },
+            D2D_RECT_F { left: tr.left - 12.0, top: row.top, right: tr.right + 12.0, bottom: row.bottom },
         ));
     }
 
     unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, gfx: &Gfx, cfg: &Config) {
         self.ensure_fonts(gfx);
         let Some(f) = &self.fonts else { return };
-        let (f_title, f_body, f_small, f_label) = (f.title.clone(), f.body.clone(), f.small.clone(), f.label.clone());
+        let (f_title, f_brand, f_body, f_icons) = (f.title.clone(), f.brand.clone(), f.body.clone(), f.icons.clone());
         self.hits.clear();
         rt.Clear(Some(&hex(BG, 1.0)));
 
-        // Header
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_title,
-            "Music Notch",
-            rect(24.0, 18.0, 400.0, 30.0),
-            TEXT,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            "Changes apply instantly and are saved automatically.",
-            rect(24.0, 46.0, 500.0, 18.0),
-            SUB,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            rect(W - 224.0, 20.0, 200.0, 20.0),
-            SUB,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-        );
-        // Author credit - clickable, opens the GitHub profile.
-        let credit = rect(W - 264.0, 42.0, 240.0, 20.0);
-        let hot = self.hover == Some(Hit::Credit);
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            AUTHOR_CREDIT,
-            credit,
-            if hot { ACCENT } else { SUB },
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-        );
-        self.hits.push((Hit::Credit, D2D_RECT_F { left: credit.right - 160.0, ..credit }));
+        // ---------------- sidebar
+        b.SetColor(&hex(SIDE, 1.0));
+        rt.FillRectangle(&rect(0.0, 0.0, SIDE_W, H), b);
+        if let Some(icon) = self.app_icon(rt, gfx, (28.0 * self.k).round() as i32) {
+            rt.DrawBitmap(&icon, Some(&rect(22.0, 22.0, 28.0, 28.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+        self.text(rt, gfx, b, &f_brand, "Music Notch", rect(60.0, 22.0, SIDE_W - 70.0, 28.0), TEXT, 1.0, LEAD);
 
-        let (lx, rx, cw) = (20.0, 380.0, 340.0);
-        let section = |s: &Self, title: &str, x: f32, y: f32| {
-            s.text(rt, gfx, b, &f_label, title, rect(x + 4.0, y, 300.0, 16.0), SUB, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
-        };
+        let nav_y = |i: f32| 78.0 + i * 40.0;
+        self.nav.target = self.page as f32;
+        let sel_y = nav_y(self.nav.value);
+        b.SetColor(&hex(0x24242a, 1.0));
+        rt.FillRoundedRectangle(&rr(rect(12.0, sel_y, SIDE_W - 24.0, 36.0), 6.0), b);
+        for (i, (name, glyph)) in PAGES.iter().enumerate() {
+            let r = rect(12.0, nav_y(i as f32), SIDE_W - 24.0, 36.0);
+            let hot = self.hover == Some(Hit::Nav(i));
+            if hot && i != self.page {
+                b.SetColor(&hex(0x1f1f24, 1.0));
+                rt.FillRoundedRectangle(&rr(r, 6.0), b);
+            }
+            let on = i == self.page;
+            let c = if on || hot { TEXT } else { 0xb4b4bd };
+            self.text(
+                rt,
+                gfx,
+                b,
+                &f_icons,
+                glyph,
+                rect(r.left + 14.0, r.top, 20.0, 36.0),
+                c,
+                1.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            self.text(rt, gfx, b, &f_body, name, rect(r.left + 46.0, r.top, 130.0, 36.0), c, 1.0, LEAD);
+            self.hits.push((Hit::Nav(i), r));
+        }
+        // the accent marker slides between items
+        let stretch = 1.0 - ((self.nav.value - self.nav.value.round()).abs() * 2.0).min(1.0);
+        let mh = 16.0 * (0.6 + 0.4 * stretch);
+        b.SetColor(&hex(ACCENT, 1.0));
+        rt.FillRoundedRectangle(&rr(rect(12.0, sel_y + 18.0 - mh / 2.0, 3.0, mh), 1.5), b);
 
-        // ---------------- Position
-        section(self, "POSITION", lx, 86.0);
-        let card = rect(lx, 106.0, cw, 262.0);
-        self.card(rt, b, card);
-        let (ix, iw) = (card.left + 16.0, cw - 32.0);
-        // segmented control
+        // ---------------- page
+        let (title, _) = PAGES[self.page];
+        self.text(rt, gfx, b, &f_title, title, rect(CX, 22.0, CW, 40.0), TEXT, 1.0, LEAD);
+        let y0 = 84.0;
+        match self.page {
+            0 => self.page_general(rt, gfx, b, cfg, y0),
+            1 => self.page_appearance(rt, gfx, b, cfg, y0),
+            2 => self.page_position(rt, gfx, b, cfg, y0),
+            3 => self.page_controls(rt, gfx, b, cfg, y0),
+            _ => self.page_about(rt, gfx, b, y0),
+        }
+    }
+
+    unsafe fn page_general(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        cfg: &Config,
+        y: f32,
+    ) {
+        let y = self.heading(rt, gfx, b, "Startup", y);
+        let rows = self.card(rt, b, y, &[64.0]);
+        self.switch_row(rt, gfx, b, cfg, 8, rows[0]);
+        let y = self.heading(rt, gfx, b, "Visibility", rows[0].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[64.0, 64.0, 64.0]);
+        for (row, i) in rows.into_iter().zip([1, 6, 7]) {
+            self.switch_row(rt, gfx, b, cfg, i, row);
+        }
+    }
+
+    unsafe fn page_appearance(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        cfg: &Config,
+        y: f32,
+    ) {
+        let y = self.heading(rt, gfx, b, "Notch", y);
+        let rows = self.card(rt, b, y, &[52.0, 52.0, 52.0, 52.0]);
+        self.row_label(rt, gfx, b, rows[0], "Size", "", 160.0);
+        self.slider(rt, gfx, b, cfg, Sl::Scale, rows[0]);
+        self.row_label(rt, gfx, b, rows[1], "Opacity", "", 160.0);
+        self.slider(rt, gfx, b, cfg, Sl::Opacity, rows[1]);
+        self.row_label(rt, gfx, b, rows[2], "When collapsed, show", "", 220.0);
+        self.seg_view.target = cfg.idle_view as f32;
+        let v = self.seg_view.value;
+        let seg = |row: D2D_RECT_F| rect(row.right - 18.0 - 236.0, row.top + 10.0, 236.0, 32.0);
+        self.segmented(rt, gfx, b, seg(rows[2]), &["Song name", "Visualizer"], v, Hit::View);
+        self.row_label(rt, gfx, b, rows[3], "Timeline style", "", 220.0);
+        self.seg_tl.target = if cfg.wave_timeline { 0.0 } else { 1.0 };
+        let v = self.seg_tl.value;
+        self.segmented(rt, gfx, b, seg(rows[3]), &["Waveform", "Classic"], v, Hit::Timeline);
+
+        let y = self.heading(rt, gfx, b, "Color and motion", rows[3].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[64.0, 64.0]);
+        self.switch_row(rt, gfx, b, cfg, 2, rows[0]);
+        self.switch_row(rt, gfx, b, cfg, 3, rows[1]);
+    }
+
+    unsafe fn page_position(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        cfg: &Config,
+        y: f32,
+    ) {
+        let y = self.heading(rt, gfx, b, "Placement", y);
+        let rows = self.card(rt, b, y, &[60.0, 52.0, 52.0, 52.0]);
+        self.row_label(rt, gfx, b, rows[0], "Alignment", "You can also drag the notch anywhere", 230.0);
         self.seg.target = cfg.anchor as f32;
         let v = self.seg.value;
+        let r0 = rows[0];
         self.segmented(
             rt,
             gfx,
             b,
-            &f_body,
-            rect(ix, card.top + 16.0, iw, 34.0),
+            rect(r0.right - 18.0 - 236.0, r0.top + 14.0, 236.0, 32.0),
             &["Left", "Center", "Right"],
             v,
             Hit::Seg,
         );
-        let x_label = if cfg.anchor == 1 { "Horizontal" } else { "From edge" };
-        self.slider(rt, gfx, b, cfg, Sl::X, rect(ix, card.top + 60.0, iw, 32.0), x_label);
-        self.slider(rt, gfx, b, cfg, Sl::Y, rect(ix, card.top + 96.0, iw, 32.0), "From top");
+        let x_label = if cfg.anchor == 1 { "Horizontal offset" } else { "Distance from edge" };
+        self.row_label(rt, gfx, b, rows[1], x_label, "", 160.0);
+        self.slider(rt, gfx, b, cfg, Sl::X, rows[1]);
+        self.row_label(rt, gfx, b, rows[2], "Distance from top", "", 160.0);
+        self.slider(rt, gfx, b, cfg, Sl::Y, rows[2]);
 
-        // monitor picker
-        let row = rect(ix, card.top + 134.0, iw, 32.0);
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_body,
-            "Monitor",
-            D2D_RECT_F { right: row.left + 96.0, ..row },
-            TEXT,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
+        // display picker
+        let row = rows[3];
+        self.row_label(rt, gfx, b, row, "Display", "", 160.0);
         let cur = self.mons.iter().position(|m| m.name == pick_monitor(cfg).name).unwrap_or(0);
         let label = self
             .mons
             .get(cur)
             .map(|m| {
-                let name = if m.primary { "Main".to_string() } else { format!("Display {}", cur + 1) };
-                format!("{name}  ·  {}×{}", m.width(), m.height())
+                let name = if m.primary { "Primary".to_string() } else { format!("Display {}", cur + 1) };
+                format!("{name}  ·  {} × {}", m.width(), m.height())
             })
             .unwrap_or_else(|| "Display 1".into());
         let many = self.mons.len() > 1;
-        let pr = rect(row.left + 100.0, row.top + 2.0, 28.0, 28.0);
-        let nr = rect(row.right - 28.0, row.top + 2.0, 28.0, 28.0);
+        let cy = (row.top + row.bottom) / 2.0;
+        let nr = rect(row.right - 18.0 - 30.0, cy - 15.0, 30.0, 30.0);
+        let pr = rect(nr.left - 220.0, cy - 15.0, 30.0, 30.0);
         if many {
             self.button(rt, gfx, b, Hit::MonPrev, pr, "‹", TEXT);
             self.button(rt, gfx, b, Hit::MonNext, nr, "›", TEXT);
         }
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            &label,
-            D2D_RECT_F { left: pr.right + 4.0, right: nr.left - 4.0, ..row },
-            if many { TEXT } else { SUB },
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
-
-        self.button(rt, gfx, b, Hit::Snap, rect(ix, card.top + 178.0, iw, 34.0), "Snap back to top center", TEXT);
-        self.text(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            "Tip: you can also just drag the notch around.",
-            rect(ix, card.top + 220.0, iw, 28.0),
-            SUB,
-            1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
-
-        // ---------------- Appearance
-        section(self, "APPEARANCE", lx, 386.0);
-        let card = rect(lx, 406.0, cw, 174.0);
-        self.card(rt, b, card);
-        self.slider(rt, gfx, b, cfg, Sl::Scale, rect(ix, card.top + 12.0, iw, 32.0), "Size");
-        self.slider(rt, gfx, b, cfg, Sl::Opacity, rect(ix, card.top + 48.0, iw, 32.0), "Opacity");
-        for (row_y, label) in [(card.top + 86.0, "Collapsed"), (card.top + 122.0, "Timeline")] {
-            self.text(
-                rt,
-                gfx,
-                b,
-                &f_body,
-                label,
-                rect(ix, row_y, 96.0, 30.0),
-                TEXT,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            );
+        if let Some(f) = self.font(|f| &f.body) {
+            let lr = if many {
+                D2D_RECT_F { left: pr.right, right: nr.left, ..row }
+            } else {
+                D2D_RECT_F { left: pr.left, right: nr.right, ..row }
+            };
+            self.text(rt, gfx, b, &f, &label, lr, SUB, 1.0, if many { DWRITE_TEXT_ALIGNMENT_CENTER } else { TRAIL });
         }
-        self.seg_view.target = cfg.idle_view as f32;
-        let v = self.seg_view.value;
-        self.segmented(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            rect(ix + 100.0, card.top + 86.0, iw - 100.0, 30.0),
-            &["Song name", "Visualizer"],
-            v,
-            Hit::View,
-        );
-        self.seg_tl.target = if cfg.wave_timeline { 0.0 } else { 1.0 };
-        let v = self.seg_tl.value;
-        self.segmented(
-            rt,
-            gfx,
-            b,
-            &f_small,
-            rect(ix + 100.0, card.top + 122.0, iw - 100.0, 30.0),
-            &["Waveform", "Classic"],
-            v,
-            Hit::Timeline,
-        );
 
-        // ---------------- Behavior
-        section(self, "BEHAVIOR", rx, 86.0);
-        let row_h = 46.0;
-        let card = rect(rx, 106.0, cw, row_h * 9.0 + 8.0);
-        self.card(rt, b, card);
-        for (i, &(name, desc)) in TOGGLES.iter().enumerate() {
-            let row = rect(rx + 16.0, card.top + 4.0 + i as f32 * row_h, cw - 32.0, row_h);
-            if i > 0 {
-                b.SetColor(&hex(0x26262b, 1.0));
-                rt.FillRectangle(&rect(row.left, row.top, row.right - row.left, 1.0), b);
-            }
+        let y = self.heading(rt, gfx, b, "Movement", rows[3].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[64.0, 64.0]);
+        self.switch_row(rt, gfx, b, cfg, 4, rows[0]);
+        self.row_label(rt, gfx, b, rows[1], "Reset position", "Move the notch back to the top center", 300.0);
+        let r1 = rows[1];
+        self.button(rt, gfx, b, Hit::Snap, rect(r1.right - 18.0 - 96.0, r1.top + 16.0, 96.0, 32.0), "Reset", TEXT);
+    }
+
+    unsafe fn page_controls(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        cfg: &Config,
+        y: f32,
+    ) {
+        let y = self.heading(rt, gfx, b, "Mouse", y);
+        let rows = self.card(rt, b, y, &[64.0, 64.0]);
+        self.switch_row(rt, gfx, b, cfg, 0, rows[0]);
+        self.switch_row(rt, gfx, b, cfg, 5, rows[1]);
+        let y = self.heading(rt, gfx, b, "Gestures and shortcuts", rows[1].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[44.0; 5]);
+        let Some(body) = self.font(|f| &f.body) else { return };
+        for (row, (what, how)) in rows.into_iter().zip(SHORTCUTS) {
+            self.row_label(rt, gfx, b, row, what, "", 220.0);
             self.text(
                 rt,
                 gfx,
                 b,
-                &f_body,
-                name,
-                rect(row.left, row.top + 5.0, cw - 100.0, 20.0),
-                TEXT,
-                1.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-            );
-            self.text(
-                rt,
-                gfx,
-                b,
-                &f_small,
-                desc,
-                rect(row.left, row.top + 24.0, cw - 100.0, 17.0),
+                &body,
+                how,
+                D2D_RECT_F { left: row.left + 240.0, right: row.right - 18.0, ..row },
                 SUB,
                 1.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
+                TRAIL,
             );
-            let on = toggle_value(cfg, self.startup, i);
-            self.tog[i].target = if on { 1.0 } else { 0.0 };
-            let t = self.tog[i].value.clamp(0.0, 1.0);
-            let sw = rect(row.right - 40.0, row.top + (row_h - 22.0) / 2.0, 40.0, 22.0);
-            let base = if self.hover == Some(Hit::Toggle(i)) { 0x44444d } else { 0x3a3a42 };
-            b.SetColor(&hex(mix(base, ACCENT, t), 1.0));
-            rt.FillRoundedRectangle(&rr(sw, 11.0), b);
-            let kx = lerp(sw.left + 11.0, sw.right - 11.0, self.tog[i].value);
-            b.SetColor(&hex(0xffffff, 1.0));
-            rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, sw.top + 11.0), radiusX: 8.0, radiusY: 8.0 }, b);
-            self.hits.push((Hit::Toggle(i), row));
         }
+    }
 
-        // ---------------- Footer
-        let fy = card.bottom + 12.0;
-        let fcard = rect(rx, fy, cw, H - 20.0 - fy);
-        self.card(rt, b, fcard);
-        let qr = rect(fcard.right - 12.0 - 96.0, fcard.top + (fcard.bottom - fcard.top - 30.0) / 2.0, 96.0, 30.0);
+    unsafe fn page_about(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, y: f32) {
+        let (Some(title), Some(body)) = (self.font(|f| &f.brand), self.font(|f| &f.body)) else { return };
+        let rows = self.card(rt, b, y, &[88.0]);
+        let r = rows[0];
+        let big = self.big_icon(rt, gfx);
+        if let Some(big) = big {
+            rt.DrawBitmap(
+                &big,
+                Some(&rect(r.left + 18.0, r.top + 16.0, 56.0, 56.0)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        self.text(rt, gfx, b, &title, "Music Notch", rect(r.left + 90.0, r.top + 22.0, 300.0, 22.0), TEXT, 1.0, LEAD);
         self.text(
             rt,
             gfx,
             b,
-            &f_small,
-            "Right-click the tray icon for more",
-            rect(fcard.left + 16.0, fcard.top, qr.left - fcard.left - 24.0, fcard.bottom - fcard.top),
+            &body,
+            concat!("Version ", env!("CARGO_PKG_VERSION")),
+            rect(r.left + 90.0, r.top + 46.0, 300.0, 20.0),
             SUB,
             1.0,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            LEAD,
         );
-        self.button(rt, gfx, b, Hit::Quit, qr, "Quit", 0xff7a7a);
+        // author credit: opens the project page
+        let hot = self.hover == Some(Hit::Credit);
+        let cr = rect(r.right - 18.0 - 160.0, r.top, 160.0, r.bottom - r.top);
+        self.text(rt, gfx, b, &body, AUTHOR_CREDIT, cr, if hot { ACCENT } else { SUB }, 1.0, TRAIL);
+        self.hits.push((
+            Hit::Credit,
+            D2D_RECT_F { left: cr.right - 80.0, top: r.top + 30.0, bottom: r.bottom - 30.0, ..cr },
+        ));
+
+        let y = self.heading(rt, gfx, b, "Project", r.bottom + 24.0);
+        let rows = self.card(rt, b, y, &[64.0]);
+        let r = rows[0];
+        self.row_label(rt, gfx, b, r, "Source code and releases", "Open-source under the MIT License", 300.0);
+        self.button(rt, gfx, b, Hit::Credit, rect(r.right - 18.0 - 110.0, r.top + 16.0, 110.0, 32.0), "GitHub", TEXT);
+
+        let y = self.heading(rt, gfx, b, "App", r.bottom + 24.0);
+        let rows = self.card(rt, b, y, &[64.0, 64.0]);
+        let r = rows[0];
+        self.row_label(rt, gfx, b, r, "Welcome tour", "A quick look at how Music Notch works", 300.0);
+        self.button(rt, gfx, b, Hit::Tour, rect(r.right - 18.0 - 110.0, r.top + 16.0, 110.0, 32.0), "Start tour", TEXT);
+        let r = rows[1];
+        self.row_label(rt, gfx, b, r, "Quit Music Notch", "Closes the notch and its tray icon", 300.0);
+        self.button(rt, gfx, b, Hit::Quit, rect(r.right - 18.0 - 110.0, r.top + 16.0, 110.0, 32.0), "Quit", DANGER);
+    }
+
+    /// A larger copy of the app icon for the About page (not cached: rarely drawn).
+    unsafe fn big_icon(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx) -> Option<ID2D1Bitmap> {
+        let saved = self.icon.take();
+        let bmp = self.app_icon(rt, gfx, (56.0 * self.k).round() as i32);
+        self.icon = saved;
+        bmp
     }
 
     // ---------------------------------------------------------------- input
@@ -838,6 +1008,15 @@ impl SettingsWin {
             return Action::None;
         }
         match h.unwrap() {
+            Hit::Nav(i) => {
+                if i != self.page {
+                    self.page = i;
+                    self.hover = None;
+                    self.active = None;
+                    self.invalidate();
+                }
+                Action::None
+            }
             Hit::Seg(i) => Action::Anchor(i),
             Hit::View(i) => Action::View(i),
             Hit::Timeline(i) => Action::Timeline(i),
@@ -847,6 +1026,7 @@ impl SettingsWin {
             Hit::MonNext => Action::Monitor(1),
             Hit::Quit => Action::Quit,
             Hit::Credit => Action::OpenAuthor,
+            Hit::Tour => Action::Tour,
             Hit::Slider(_) => Action::None,
         }
     }
@@ -871,6 +1051,9 @@ fn slider_value(cfg: &Config, sl: Sl) -> i32 {
         Sl::Opacity => cfg.opacity,
     }
 }
+
+const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| {

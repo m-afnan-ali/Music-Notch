@@ -11,6 +11,7 @@ mod gfx;
 mod media;
 mod notch;
 mod settings;
+mod tour;
 mod volume;
 
 use std::cell::RefCell;
@@ -41,6 +42,7 @@ use gfx::Gfx;
 use media::Media;
 use notch::{Hud, Notch};
 use settings::{Action, SettingsWin, Sl};
+use tour::{Tour, TourAction};
 use volume::Volume;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -57,6 +59,7 @@ struct App {
     gfx: Gfx,
     notch: Notch,
     settings: Option<SettingsWin>,
+    tour: Option<Tour>,
     media: Media,
     host: HWND,
     hinst: HINSTANCE,
@@ -139,6 +142,7 @@ fn main() {
         register(w!("MusicNotchHost"), Some(host_proc));
         register(w!("MusicNotchWindow"), Some(notch_proc));
         register(settings::CLASS, Some(settings_proc));
+        register(tour::CLASS, Some(tour_proc));
 
         let Ok(host) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -200,6 +204,7 @@ fn main() {
                 gfx,
                 notch,
                 settings: None,
+                tour: None,
                 media,
                 host,
                 hinst,
@@ -223,6 +228,13 @@ fn main() {
         if std::env::args().any(|a| a == "--settings") {
             with_app(open_settings);
         }
+        // First launch after install (or --tour): show the welcome tour.
+        let want_tour = std::env::args().any(|a| a == "--tour");
+        with_app(|a| {
+            if a.snapshot.is_none() && (want_tour || !a.cfg.tour_done) {
+                open_tour(a);
+            }
+        });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -287,6 +299,46 @@ fn open_settings(a: &mut App) {
         return;
     }
     a.settings = SettingsWin::open(&a.cfg, a.hinst);
+}
+
+fn open_tour(a: &mut App) {
+    if let Some(t) = &a.tour {
+        t.focus();
+        return;
+    }
+    a.tour = Tour::open(&a.cfg, a.hinst);
+}
+
+/// Applies a choice made in the welcome tour.
+fn apply_tour(a: &mut App, act: TourAction) {
+    let close = match act {
+        TourAction::None => false,
+        TourAction::Done => true,
+        TourAction::OpenSettings => {
+            open_settings(a);
+            true
+        }
+        TourAction::ToggleStartup => {
+            autostart::set(!autostart::enabled());
+            let on = autostart::enabled();
+            if let Some(t) = a.tour.as_mut() {
+                t.set_startup(on);
+            }
+            if let Some(s) = a.settings.as_mut() {
+                s.set_startup(on);
+            }
+            false
+        }
+    };
+    if close {
+        if let Some(t) = &a.tour {
+            unsafe {
+                // Posted, not destroyed here: WM_DESTROY needs the app state,
+                // which is still borrowed at this point.
+                let _ = PostMessageW(Some(t.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// Applies a change coming from the settings window.
@@ -362,6 +414,10 @@ fn apply(a: &mut App, act: Action) {
         }
         Action::Quit => {
             unsafe { PostQuitMessage(0) };
+            return;
+        }
+        Action::Tour => {
+            open_tour(a);
             return;
         }
         Action::OpenAuthor => {
@@ -455,6 +511,7 @@ unsafe fn show_menu(host: HWND) {
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
     let Ok(m) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(m, MF_STRING, 1, w!("Settings…"));
+    let _ = AppendMenuW(m, MF_STRING, 7, w!("Welcome tour"));
     let _ = AppendMenuW(m, MF_STRING, 2, w!("Snap to top center"));
     let _ = AppendMenuW(m, MF_STRING | check(info.locked), 3, w!("Lock position"));
     let _ = AppendMenuW(
@@ -494,6 +551,7 @@ unsafe fn show_menu(host: HWND) {
     drop(labels);
     with_app(|a| match cmd {
         1 => open_settings(a),
+        7 => open_tour(a),
         2 => apply(a, Action::Snap),
         3 => {
             a.cfg.locked ^= true;
@@ -594,6 +652,22 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             });
             return LRESULT(0);
         }
+        notch::WM_APP_FRAME => {
+            with_app(|a| a.notch.on_frame(&a.gfx, &a.cfg));
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            // Middle-click anywhere on the notch: mute / unmute the playing app.
+            with_app(|a| {
+                if a.notch.track.active {
+                    let app = a.notch.track.app.clone();
+                    if let Some(muted) = a.volume.toggle_mute(&app) {
+                        a.notch.show_hud(Hud::Mute(muted));
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_FOREGROUND => {
             with_app(|a| {
                 if let Some((path, _)) = apps::foreground_app() {
@@ -658,6 +732,12 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 if let Some(secs) = click.seek {
                     a.media.seek(secs);
+                }
+                if click.mute {
+                    let app = a.notch.track.app.clone();
+                    if let Some(muted) = a.volume.toggle_mute(&app) {
+                        a.notch.show_hud(Hud::Mute(muted));
+                    }
                 }
                 if click.focus {
                     let app = a.notch.track.app.clone();
@@ -800,6 +880,81 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            with_app(|a| {
+                if let Some(t) = a.tour.as_mut() {
+                    t.paint(&a.gfx, &a.cfg);
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_SIZE => {
+            with_app(|a| a.tour.as_mut().map(|t| t.resize()));
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let (x, y) = xy(lp);
+            if msg == WM_LBUTTONDOWN {
+                SetCapture(hwnd);
+            } else if msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+            with_app(|a| {
+                let Some(t) = a.tour.as_mut() else { return };
+                let act = match msg {
+                    WM_MOUSEMOVE => {
+                        t.on_move(x, y);
+                        TourAction::None
+                    }
+                    WM_LBUTTONDOWN => {
+                        t.on_down(x, y);
+                        TourAction::None
+                    }
+                    _ => t.on_up(x, y),
+                };
+                apply_tour(a, act);
+            });
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            with_app(|a| {
+                let Some(t) = a.tour.as_mut() else { return };
+                let act = t.on_key(wp.0 as u16);
+                apply_tour(a, act);
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| a.tour.as_mut().map(|t| t.on_leave()));
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let r = *(lp.0 as *const RECT);
+            with_app(|a| a.tour.as_mut().map(|t| t.dpi_changed(&r)));
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            with_app(|a| {
+                a.tour = None; // frees the render target, bitmaps and fonts
+                if !a.cfg.tour_done {
+                    a.cfg.tour_done = true;
+                    a.cfg.save();
+                }
+                SetTimer(Some(a.notch.hwnd), notch::T_TRIM, 3000, None);
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 /// `--snapshot <dir>`: renders the notch (collapsed + expanded) and the
 /// settings window to PNGs, then exits. Used for README screenshots.
 fn snapshot(a: &mut App) {
@@ -845,6 +1000,26 @@ fn snapshot(a: &mut App) {
     a.notch.render(&a.gfx, &a.cfg);
     a.notch.save_png(&a.gfx, &format!("{dir}\\notch-paused.png"));
     a.notch.clear_hud();
+    // Hover drawer (expand-on-hover off), in both collapsed views, and the mute message.
+    let saved_expand = a.cfg.expand_on_hover;
+    a.cfg.expand_on_hover = false;
+    for (view, name) in [(0, "notch-drawer"), (1, "notch-drawer-visualizer")] {
+        a.cfg.idle_view = view;
+        a.notch.skip_name_intro();
+        a.notch.force_hover = Some(true);
+        a.notch.update_targets(&a.cfg);
+        a.notch.settle();
+        a.notch.render(&a.gfx, &a.cfg);
+        a.notch.save_png(&a.gfx, &format!("{dir}\\{name}.png"));
+    }
+    a.notch.force_hover = Some(false);
+    a.notch.update_targets(&a.cfg);
+    a.notch.show_hud(Hud::Mute(true));
+    a.notch.settle();
+    a.notch.render(&a.gfx, &a.cfg);
+    a.notch.save_png(&a.gfx, &format!("{dir}\\notch-muted.png"));
+    a.notch.clear_hud();
+    a.cfg.expand_on_hover = saved_expand;
     a.cfg.idle_view = saved_view;
     // Demo screenshots show default options rather than the user's own settings.
     let shown_cfg = if demo { Config::default() } else { a.cfg.clone() };
@@ -852,6 +1027,18 @@ fn snapshot(a: &mut App) {
     if demo {
         s.set_startup(false);
     }
-    let _ = s.save_png(&a.gfx, &shown_cfg, &format!("{dir}\\settings.png"));
+    for (page, name) in ["settings", "settings-appearance", "settings-position", "settings-controls", "settings-about"]
+        .into_iter()
+        .enumerate()
+    {
+        s.show_page(page);
+        let _ = s.save_png(&a.gfx, &shown_cfg, &format!("{dir}\\{name}.png"));
+    }
+    let mut t = Tour::headless();
+    t.set_startup(false);
+    for step in 0..5 {
+        t.show_step(step);
+        let _ = t.save_png(&a.gfx, &format!("{dir}\\tour-{}.png", step + 1));
+    }
     unsafe { PostQuitMessage(0) };
 }

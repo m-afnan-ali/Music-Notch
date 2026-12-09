@@ -37,6 +37,66 @@ impl Gfx {
         }
     }
 
+    /// Decodes an embedded PNG into a bitmap for `rt`.
+    pub fn png_bitmap(&self, rt: &ID2D1RenderTarget, png: &[u8]) -> Option<ID2D1Bitmap> {
+        unsafe {
+            let stream = self.wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(png).ok()?;
+            let dec =
+                self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+            let frame = dec.GetFrame(0).ok()?;
+            self.to_d2d(rt, &frame.cast().ok()?)
+        }
+    }
+
+    /// The app's own icon (resource 1) at `px` pixels, as a bitmap for `rt`.
+    pub fn icon_bitmap(&self, rt: &ID2D1RenderTarget, px: i32) -> Option<ID2D1Bitmap> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR};
+        unsafe {
+            let module = GetModuleHandleW(None).ok()?;
+            let id = PCWSTR(std::ptr::without_provenance(1));
+            let h = LoadImageW(Some(HINSTANCE(module.0)), id, IMAGE_ICON, px, px, LR_DEFAULTCOLOR).ok()?;
+            let icon = HICON(h.0);
+            let wic = self.wic.CreateBitmapFromHICON(icon);
+            let _ = DestroyIcon(icon);
+            self.to_d2d(rt, &wic.ok()?.cast().ok()?)
+        }
+    }
+
+    fn to_d2d(&self, rt: &ID2D1RenderTarget, src: &IWICBitmapSource) -> Option<ID2D1Bitmap> {
+        unsafe {
+            let conv = self.wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                src,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+        }
+    }
+
+    /// The system icon font (Segoe Fluent Icons on Windows 11, MDL2 on 10).
+    pub fn icon_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+        let fam = first_family(&self.dw, &[w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")])
+            .unwrap_or_else(|| HSTRING::from("Segoe MDL2 Assets"));
+        unsafe {
+            self.dw.CreateTextFormat(
+                &fam,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )
+        }
+    }
+
     pub fn format(&self, size: f32, bold: bool, trim: bool) -> Result<IDWriteTextFormat> {
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
@@ -145,6 +205,20 @@ impl Gfx {
             frame.Commit()?;
             enc.Commit()
         }
+    }
+}
+
+/// The first installed font family from `names`.
+fn first_family(dw: &IDWriteFactory, names: &[PCWSTR]) -> Option<HSTRING> {
+    unsafe {
+        let mut coll = None;
+        dw.GetSystemFontCollection(&mut coll, false).ok()?;
+        let c = coll?;
+        names.iter().find_map(|name| {
+            let (mut idx, mut exists) = (0u32, BOOL(0));
+            (c.FindFamilyName(*name, &mut idx, &mut exists).is_ok() && exists.as_bool())
+                .then(|| HSTRING::from_wide(name.as_wide()))
+        })
     }
 }
 

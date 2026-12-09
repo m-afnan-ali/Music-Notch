@@ -20,6 +20,8 @@ Made by **[USRNME](https://github.com/m-afnan-ali)**
 
 <img src="docs/notch-volume.png" width="440" alt="Scrolling over the notch changes the app's volume">
 
+<img src="docs/notch-drawer.png" width="440" alt="Hover controls: the song name becomes a track slider with buttons at its sides">
+
 </div>
 
 ---
@@ -33,10 +35,11 @@ Made by **[USRNME](https://github.com/m-afnan-ali)**
 - **Fits wherever you put it**: flush into a top corner, a classic notch along the top, or along the bottom edge. In the lower half of the screen it expands upward, so it never goes off-screen.
 - **Control it without opening anything**:
   - **Scroll** over the notch to turn the playing app's own volume up or down (its slider in the Windows Volume Mixer, so the rest of your PC isn't affected). A volume bar shows on the notch while you scroll.
-  - **Click** the notch to play or pause when *Expand on hover* is off.
   - **Swipe** left or right to skip when *Lock position* is on and *Expand on hover* is off.
   - **Drag the timeline** to jump anywhere in the song, and toggle **shuffle** and **repeat** from the expanded notch.
-  - **Click the cover** to bring the player to the front. A small badge on the cover shows which app is playing.
+  - **Click the cover** to open the player (bring it to the front). A small badge on the cover shows which app is playing. Pressing and dragging on the same spot moves the notch instead, so a drag never counts as a click.
+  - **Hover controls**: with *Expand on hover* off, hovering turns the song name into a track slider (with times) and pops shuffle, repeat and play/pause out at its sides, spaced apart. The buttons only respond once they have fully appeared, so passing the mouse over the notch can't trigger anything.
+  - **Middle-click** the notch, or click the visualizer, to mute or unmute the playing app.
   - **Ctrl+Alt+N** shows or hides the notch from anywhere.
 - **Peeks when the song changes**: the notch briefly opens to show the new cover and title, then tucks itself away.
 - **Switch players**: when more than one app is playing (say Spotify and a browser), pick which one the notch shows from the right-click menu, or scroll sideways on a touchpad.
@@ -70,13 +73,17 @@ How it gets there:
 
 ## Settings
 
-<img src="docs/settings.png" width="640" alt="Settings window">
+<img src="docs/settings.png" width="380" alt="Settings: General"> <img src="docs/settings-appearance.png" width="380" alt="Settings: Appearance">
 
 Open it by **left-clicking the tray icon**, or right-click the notch and choose **Settings…**
 
-- **Position**: left corner, center or right corner; offset from the center or edge; distance from the top (all the way down to the bottom edge); which monitor.
-- **Appearance**: size (70–160%), opacity, collapsed view (song name or visualizer) and timeline style (waveform hills or a classic bar).
-- **Behavior**: expand on hover, hide when nothing is playing, album-color tint, animated equalizer, lock position, and start with Windows.
+- **General**: start with Windows, hide when nothing is playing, hide during games and full screen, peek on track change.
+- **Appearance**: size (70–160%), opacity, collapsed view (song name or visualizer), timeline style (waveform or classic), album colors, animated equalizer.
+- **Position**: left, center or right; offset; distance from the top (all the way down to the bottom edge); which display; lock; reset.
+- **Controls**: expand on hover, scroll for volume, and a list of the gestures and shortcuts.
+- **About**: version, project link, the welcome tour and quit.
+
+New installs open with a short welcome tour. Replay it any time from the tray menu (**Welcome tour**) or **Settings → About**.
 
 Settings are saved to `%APPDATA%\MusicNotch\settings.ini`.
 
@@ -101,13 +108,14 @@ Settings are saved to `%APPDATA%\MusicNotch\settings.ini`.
 | Hover the notch | Expand it to show the cover, progress and controls |
 | Drag the notch | Move it (it snaps to the top and bottom edges, the corners and the center) |
 | Scroll over the notch | Turn the playing app's volume up / down |
-| Click the notch | Play / pause (when hover-expand is off) |
 | Swipe left / right | Previous / next song (when locked with hover-expand off) |
 | Drag the timeline | Jump to that point in the song |
-| Click the cover (expanded) | Bring the playing app to the front |
+| Click the cover | Open the player (bring it to the front) |
+| Hover (expand-on-hover off) | The song name becomes a track slider; shuffle, repeat and play/pause pop out |
+| Middle-click, or click the visualizer | Mute / unmute the playing app |
 | Scroll sideways (touchpad) | Switch between players |
 | Ctrl+Alt+N | Show / hide the notch |
-| Right-click the notch or tray icon | Settings, snap to center, lock, hide, choose player, always hide over the current app, quit |
+| Right-click the notch or tray icon | Settings, welcome tour, snap to center, lock, hide, choose player, always hide over the current app, quit |
 | Left-click the tray icon | Open Settings |
 
 ## Security
@@ -152,7 +160,7 @@ To build the installer too, install [Inno Setup 6](https://jrsoftware.org/isinfo
 `iscc /DAppVersion=1.0.0 /DAppVersionNum=1.0.0.0 installer\music-notch.iss` (output in `target\installer`).
 Releases are built automatically. See [RELEASING.md](RELEASING.md).
 
-`tools/make_icon.py` regenerates `assets/icon.ico` (it needs `pip install PySide6-Essentials`).
+`tools/make_icon.py` regenerates `assets/icon.ico` and `assets/icon.png` (it needs `pip install pillow`).
 
 ### Project layout
 
@@ -161,6 +169,7 @@ src/
   main.rs      windows, tray icon, menu, message loop
   notch.rs     the notch: layout, animation, rendering, input
   settings.rs  the custom-drawn settings window
+  tour.rs      the first-run welcome tour
   media.rs     Windows media session reader (background thread)
   audio.rs     output level meter for the visualizer
   gfx.rs       Direct2D / DirectWrite / WIC helpers, colors, monitors

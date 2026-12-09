@@ -32,6 +32,8 @@ pub struct Config {
     pub peek_on_change: bool,
     /// Lower-case exe names the notch always hides over (e.g. "fc26.exe").
     pub hide_apps: Vec<String>,
+    /// The welcome tour was seen (or skipped). Existing installs count as seen.
+    pub tour_done: bool,
 }
 
 /// Most apps the user can add to the "always hide over" list.
@@ -57,6 +59,7 @@ impl Default for Config {
             hide_fullscreen: true,
             peek_on_change: true,
             hide_apps: Vec::new(),
+            tour_done: false,
         }
     }
 }
@@ -71,6 +74,8 @@ impl Config {
         // A real settings file is a few hundred bytes; ignore anything huge.
         let small = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() <= 64 * 1024);
         let Some(text) = path().filter(small).and_then(|p| fs::read_to_string(p).ok()) else { return c };
+        // Settings from before the tour existed: not a new install.
+        c.tour_done = true;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
@@ -93,6 +98,7 @@ impl Config {
                 ("scroll_volume", _) => c.scroll_volume = b,
                 ("hide_fullscreen", _) => c.hide_fullscreen = b,
                 ("peek_on_change", _) => c.peek_on_change = b,
+                ("tour_done", _) => c.tour_done = b,
                 ("hide_apps", _) => {
                     c.hide_apps = v
                         .split('|')
@@ -114,11 +120,11 @@ impl Config {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let text = format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\nalbum_tint={}\nanimate_bars={}\nlocked={}\nidle_view={}\nwave_timeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\nalbum_tint={}\nanimate_bars={}\nlocked={}\nidle_view={}\nwave_timeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.album_tint),
             b(self.animate_bars), b(self.locked), self.idle_view, b(self.wave_timeline), b(self.scroll_volume),
-            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|")
+            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"), b(self.tour_done)
         );
         let _ = fs::write(p, text);
     }

@@ -9,11 +9,19 @@ pub struct Spring {
     vel: f32,
     k: f32,
     d: f32,
+    /// Below this distance (and eps/0.1 per second of speed) it snaps to rest.
+    eps: f32,
 }
 
 impl Spring {
     pub fn new(value: f32, stiffness: f32) -> Self {
-        Self { value, target: value, vel: 0.0, k: stiffness, d: 2.0 * stiffness.sqrt() * 0.82 }
+        Self { value, target: value, vel: 0.0, k: stiffness, d: 2.0 * stiffness.sqrt() * 0.82, eps: 1e-3 }
+    }
+
+    /// A spring measured in pixels: it rests once within 1/20 px, so it stops
+    /// redrawing as soon as further motion would be invisible.
+    pub fn px(value: f32, stiffness: f32) -> Self {
+        Self { eps: 0.05, ..Self::new(value, stiffness) }
     }
 
     /// Advance the simulation. Returns `true` while still moving.
@@ -29,7 +37,7 @@ impl Spring {
             self.vel += a * h;
             self.value += self.vel * h;
         }
-        if (self.target - self.value).abs() < 1e-3 && self.vel.abs() < 1e-3 {
+        if (self.target - self.value).abs() < self.eps && self.vel.abs() < self.eps * 10.0 {
             self.snap();
             return false;
         }

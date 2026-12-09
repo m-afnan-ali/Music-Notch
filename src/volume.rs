@@ -66,6 +66,30 @@ impl Volume {
         }
     }
 
+    /// Mutes or unmutes the playing app (system volume if it can't be found).
+    /// Returns the new state: true = muted.
+    pub fn toggle_mute(&mut self, app: &str) -> Option<bool> {
+        let sessions = self.sessions_for(app);
+        unsafe {
+            if let Some(first) = sessions.first() {
+                let muted = !first.GetMute().ok()?.as_bool();
+                for s in &sessions {
+                    let _ = s.SetMute(muted, std::ptr::null());
+                }
+                return Some(muted);
+            }
+            let ep: IAudioEndpointVolume = self
+                .enumerator()?
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .ok()?
+                .Activate(CLSCTX_ALL, None)
+                .ok()?;
+            let muted = !ep.GetMute().ok()?.as_bool();
+            let _ = ep.SetMute(muted, std::ptr::null());
+            Some(muted)
+        }
+    }
+
     fn enumerator(&mut self) -> Option<&IMMDeviceEnumerator> {
         if self.enumerator.is_none() {
             self.enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
