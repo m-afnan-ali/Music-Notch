@@ -37,7 +37,8 @@ pub const WM_APP_FRAME: u32 = WM_APP + 4;
 /// Paces animation frames to the display's refresh (via DWM) instead of the
 /// coarse Windows timer, which only fires every ~16-32 ms and looks choppy.
 /// Mode 0 = stopped (the thread sleeps), 1 = 60 fps for motion, 2 = 30 fps for
-/// the always-running bars and scrolling title (keeps idle CPU low).
+/// the always-running bars and scrolling title (keeps idle CPU low), 3 = the
+/// notch is gone and the thread ends.
 struct FrameClock {
     mode: std::sync::atomic::AtomicU8,
     pending: std::sync::atomic::AtomicBool,
@@ -59,6 +60,9 @@ impl FrameClock {
             let mut last = Instant::now();
             loop {
                 let mode = c2.mode.load(Acquire);
+                if mode == 3 {
+                    return;
+                }
                 if mode == 0 {
                     let guard = c2.lock.lock().unwrap();
                     let _guard = c2.wake.wait_while(guard, |_| c2.mode.load(Acquire) == 0).unwrap();
@@ -123,6 +127,8 @@ const PEEK_SECS: f32 = 3.5;
 /// How long the song name shows before the visualizer takes over.
 const NAME_SECS: f32 = 4.0;
 const MARQUEE_GAP: f32 = 40.0;
+/// How many made-up songs `play_demo` knows.
+pub const DEMO_SONGS: usize = 3;
 /// Horizontal drag distance (logical px) that counts as a skip.
 const SWIPE_SKIP: f32 = 48.0;
 
@@ -289,6 +295,9 @@ pub struct Notch {
     /// Whether the window is actually shown (ShowWindow state).
     win_shown: bool,
     anim_bars: bool,
+    /// A pretend screen (the welcome tour's stage) to live on instead of a real
+    /// monitor. Its bars move by themselves rather than to the system's sound.
+    pub stage: Option<Mon>,
 }
 
 impl Notch {
@@ -383,13 +392,18 @@ impl Notch {
             suppressed: false,
             win_shown: false,
             anim_bars: true,
+            stage: None,
         }
     }
 
     // ------------------------------------------------------------- placement
 
+    fn monitor(&self, cfg: &Config) -> Mon {
+        self.stage.clone().unwrap_or_else(|| pick_monitor(cfg))
+    }
+
     pub fn reposition(&mut self, cfg: &Config) {
-        let mon = pick_monitor(cfg);
+        let mon = self.monitor(cfg);
         let k = mon.dpi as f32 / 96.0 * cfg.scale as f32 / 100.0;
         if (k - self.k).abs() > 0.01 {
             self.k = k;
@@ -707,7 +721,11 @@ impl Notch {
         if eq_anim {
             self.phase += dt;
             // Live level from the system output, or a soft procedural pulse.
-            let lvl = if playing { self.meter.level() } else { Some(0.0) };
+            let lvl = match (playing, &self.stage) {
+                (false, _) => Some(0.0),
+                (true, Some(_)) => None,
+                (true, None) => self.meter.level(),
+            };
             self.has_meter = lvl.is_some();
             let p = self.phase;
             self.level = lvl.unwrap_or(0.35 + 0.6 * ((p * 2.3).sin() * (p * 0.71 + 1.0).sin()).abs());
@@ -2022,7 +2040,7 @@ impl Notch {
 
     /// Screen position of the collapsed pill's top-left corner for a config.
     fn collapsed_origin(&self, cfg: &Config) -> (f32, f32) {
-        let mon = pick_monitor(cfg);
+        let mon = self.monitor(cfg);
         let r = mon.rect;
         let cw = COLLAPSED.0 * self.k;
         let x = match cfg.anchor {
@@ -2142,8 +2160,8 @@ impl Notch {
             self.update_targets(cfg);
         }
         let (px, py) = (d_pill.0 + dx as f32, d_pill.1 + dy as f32);
-        let hmon = unsafe { MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST) };
-        let Some(mon) = mon_info(hmon) else { return false };
+        let under_mouse = || mon_info(unsafe { MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST) });
+        let Some(mon) = self.stage.clone().or_else(under_mouse) else { return false };
         let r = mon.rect;
         let k = self.k;
         let snap = 22.0 * k;
@@ -2176,23 +2194,30 @@ impl Notch {
         true
     }
 
-    /// Loads a made-up track with a generated cover (for README screenshots).
-    pub fn demo(&mut self, gfx: &Gfx, cfg: &Config) {
+    /// Plays a made-up song with a generated cover (welcome tour, screenshots).
+    pub fn play_demo(&mut self, gfx: &Gfx, cfg: &Config, song: usize) {
+        // title, artist, length, sky (top, bottom), sun position
+        type Song = (&'static str, &'static str, f64, [f32; 3], [f32; 3], (f32, f32));
+        const SONGS: [Song; DEMO_SONGS] = [
+            ("Midnight Drive", "Neon Coast", 214.0, [0.306, 0.128, 0.62], [0.85, 0.36, 0.38], (0.68, 0.34)),
+            ("Paper Boats", "Low Tide Club", 187.0, [0.05, 0.22, 0.34], [0.16, 0.62, 0.58], (0.30, 0.40)),
+            ("Second Summer", "Porch Lights", 241.0, [0.42, 0.16, 0.10], [0.95, 0.62, 0.22], (0.52, 0.62)),
+        ];
+        let i = song % DEMO_SONGS;
+        let (title, artist, dur, top, bottom, sun_at) = SONGS[i];
+        let first = !self.track.active;
         let t = Track {
             active: true,
-            title: "Midnight Drive".into(),
-            artist: "Neon Coast".into(),
+            title: title.into(),
+            artist: artist.into(),
             playing: true,
-            pos: 83.0,
-            dur: 214.0,
+            pos: if i == 0 { 83.0 } else { 0.0 },
+            dur,
             at: Some(Instant::now()),
-            key: 0xdead_beef,
-            thumb: None,
-            thumb_id: 0,
-            app: String::new(),
+            key: 0xdead_beef + i as u64,
             can_seek: true,
-            shuffle: Some(false),
-            repeat: Some(2),
+            shuffle: if first { Some(false) } else { self.track.shuffle },
+            repeat: if first { Some(2) } else { self.track.repeat },
             ..Default::default()
         };
         self.on_media(gfx, cfg, t);
@@ -2201,20 +2226,25 @@ impl Notch {
         for y in 0..n {
             for x in 0..n {
                 let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
-                let d = ((fx - 0.68).powi(2) + (fy - 0.34).powi(2)).sqrt();
+                let d = ((fx - sun_at.0).powi(2) + (fy - sun_at.1).powi(2)).sqrt();
                 let sun = (1.0 - d / 0.22).clamp(0.0, 1.0);
-                let r = lerp(0.36, 1.0, fy) * 0.85 + sun * 0.4;
-                let g = lerp(0.16, 0.45, fy) * 0.8 + sun * 0.35;
-                let b = lerp(0.62, 0.38, fy) + sun * 0.1;
-                let i = ((y * n + x) * 4) as usize;
-                px[i] = (b.min(1.0) * 255.0) as u8;
-                px[i + 1] = (g.min(1.0) * 255.0) as u8;
-                px[i + 2] = (r.min(1.0) * 255.0) as u8;
-                px[i + 3] = 255;
+                let at = ((y * n + x) * 4) as usize;
+                for (c, glow) in [0.4, 0.35, 0.1].into_iter().enumerate() {
+                    let v = lerp(top[c], bottom[c], fy) + sun * glow;
+                    px[at + 2 - c] = (v.min(1.0) * 255.0) as u8;
+                }
+                px[at + 3] = 255;
             }
         }
         self.cover_px = Some((px, n));
         self.cover = None;
+        self.retint(cfg);
+    }
+
+    /// The first demo song, frozen mid-play for screenshots.
+    pub fn demo(&mut self, gfx: &Gfx, cfg: &Config) {
+        self.track.active = false;
+        self.play_demo(gfx, cfg, 0);
         self.prev_cover = None;
         self.lay.prev_title = None;
         self.name_until = None;
@@ -2223,7 +2253,45 @@ impl Notch {
             self.hist[i] = (0.55 + 0.4 * (x * 0.5).sin() * (x * 0.13 + 1.0).cos()).clamp(0.05, 1.0) * (1.0 - x / 90.0);
         }
         self.level = 0.8;
-        self.retint(cfg);
+    }
+
+    /// Fully opened by the mouse (not by a peek or a preview).
+    pub fn opened_by_mouse(&self) -> bool {
+        self.hover && self.force_hover.is_none() && self.expand.value > 0.9
+    }
+
+    /// Opens the full player for a moment, whatever hovering is set to do.
+    pub fn peek(&mut self, cfg: &Config) {
+        self.peek_until = Some(Instant::now() + std::time::Duration::from_secs_f32(PEEK_SECS));
+        self.update_targets(cfg);
+    }
+
+    /// Starts invisible, so the next frames fade it in.
+    pub fn fade_in(&mut self) {
+        self.vis.reset(0.0, 1.0);
+    }
+
+    /// Which edges of the screen it sits on: (top, bottom, left or right).
+    pub fn edges(&self) -> (bool, bool, bool) {
+        (self.e_top, self.e_bottom, self.e_left || self.e_right)
+    }
+
+    /// Draws the current frame into another target, in that target's pixels.
+    pub fn blit(&self, rt: &ID2D1RenderTarget) {
+        let (x0, y0, x1, y1) = self.shown;
+        if self.bits.is_null() || x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES { pixelFormat: rt.GetPixelFormat(), dpiX: 96.0, dpiY: 96.0 };
+            let start = self.bits.add(((y0 * self.dib_w + x0) * 4) as usize);
+            let size = D2D_SIZE_U { width: w, height: h };
+            if let Ok(bmp) = rt.CreateBitmap(size, Some(start as *const _), (self.dib_w * 4) as u32, &props) {
+                let to = rect((self.pos.0 + x0) as f32, (self.pos.1 + y0) as f32, w as f32, h as f32);
+                rt.DrawBitmap(&bmp, Some(&to), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            }
+        }
     }
 
     /// Screenshots: skip the song-start intro (name before visualizer, and the peek).
@@ -2264,6 +2332,7 @@ impl Notch {
 
 impl Drop for Notch {
     fn drop(&mut self) {
+        self.clock.set(3);
         unsafe {
             if !self.old_bmp.is_invalid() {
                 SelectObject(self.memdc, self.old_bmp);

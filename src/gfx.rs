@@ -37,18 +37,6 @@ impl Gfx {
         }
     }
 
-    /// Decodes an embedded PNG into a bitmap for `rt`.
-    pub fn png_bitmap(&self, rt: &ID2D1RenderTarget, png: &[u8]) -> Option<ID2D1Bitmap> {
-        unsafe {
-            let stream = self.wic.CreateStream().ok()?;
-            stream.InitializeFromMemory(png).ok()?;
-            let dec =
-                self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-            let frame = dec.GetFrame(0).ok()?;
-            self.to_d2d(rt, &frame.cast().ok()?)
-        }
-    }
-
     /// The app's own icon (resource 1) at `px` pixels, as a bitmap for `rt`.
     pub fn icon_bitmap(&self, rt: &ID2D1RenderTarget, px: i32) -> Option<ID2D1Bitmap> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;

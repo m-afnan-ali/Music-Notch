@@ -143,6 +143,7 @@ fn main() {
         register(w!("MusicNotchWindow"), Some(notch_proc));
         register(settings::CLASS, Some(settings_proc));
         register(tour::CLASS, Some(tour_proc));
+        register(tour::PRACTICE_CLASS, Some(practice_proc));
 
         let Ok(host) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -326,6 +327,25 @@ fn apply_tour(a: &mut App, act: TourAction) {
             }
             if let Some(s) = a.settings.as_mut() {
                 s.set_startup(on);
+            }
+            false
+        }
+        TourAction::Swipe => {
+            if let Some(t) = a.tour.as_mut() {
+                t.toggle_swipe(&mut a.cfg);
+                a.cfg.save();
+                refresh_notch(a);
+            }
+            false
+        }
+        TourAction::Style(row, act) => {
+            apply(a, act);
+            if a.tour.as_mut().is_some_and(|t| t.release_lock(&mut a.cfg)) {
+                a.cfg.save();
+                refresh_notch(a);
+            }
+            if let Some(t) = a.tour.as_mut() {
+                t.restyle(&a.gfx, &a.cfg, row);
             }
             false
         }
@@ -898,6 +918,19 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with_app(|a| a.tour.as_mut().map(|t| t.resize()));
             return LRESULT(0);
         }
+        WM_MOVE => {
+            with_app(|a| a.tour.as_mut().map(|t| t.moved(&a.gfx)));
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            with_app(|a| a.tour.as_mut().map(|t| t.on_timer()));
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            // Only arrives here when Windows sends scrolling to the active window.
+            practice_wheel(wp, lp);
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = xy(lp);
             if msg == WM_LBUTTONDOWN {
@@ -936,7 +969,12 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DPICHANGED => {
             let r = *(lp.0 as *const RECT);
-            with_app(|a| a.tour.as_mut().map(|t| t.dpi_changed(&r)));
+            with_app(|a| {
+                if let Some(t) = a.tour.as_mut() {
+                    t.dpi_changed(&r);
+                    t.moved(&a.gfx);
+                }
+            });
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -953,6 +991,60 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn practice_wheel(wp: WPARAM, lp: LPARAM) {
+    let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+    let (sx, sy) = xy(lp);
+    with_app(|a| a.tour.as_mut().map(|t| t.practice_wheel(delta, sx, sy)));
+}
+
+/// The practice notch on the tour's stage. Same input as the real one, but it
+/// only ever reaches the tour: never the media session, volume or settings.
+unsafe extern "system" fn practice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = xy(lp);
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            let over = with_app(|a| a.tour.as_ref().is_some_and(|t| t.over_button())).unwrap_or(false);
+            SetCursor(LoadCursorW(None, if over { IDC_HAND } else { IDC_ARROW }).ok());
+            return LRESULT(1);
+        }
+        WM_TIMER if wp.0 == notch::T_ANIM => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_tick(&a.gfx, false)));
+        }
+        WM_TIMER => {
+            let _ = KillTimer(Some(hwnd), wp.0);
+        }
+        notch::WM_APP_FRAME => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_tick(&a.gfx, true)));
+        }
+        WM_MOUSEMOVE => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_move(&a.gfx, x, y)));
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_leave()));
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            with_app(|a| {
+                if let Some(t) = a.tour.as_mut() {
+                    t.focus();
+                    t.practice_down(x, y);
+                }
+            });
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_up(&a.gfx, x, y)));
+        }
+        WM_MBUTTONUP => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_mute()));
+        }
+        WM_MOUSEWHEEL => practice_wheel(wp, lp),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
 }
 
 /// `--snapshot <dir>`: renders the notch (collapsed + expanded) and the
@@ -1036,8 +1128,8 @@ fn snapshot(a: &mut App) {
     }
     let mut t = Tour::headless();
     t.set_startup(false);
-    for step in 0..5 {
-        t.show_step(step);
+    for step in 0..tour::STEPS {
+        t.show_step(&a.gfx, &shown_cfg, step);
         let _ = t.save_png(&a.gfx, &format!("{dir}\\tour-{}.png", step + 1));
     }
     unsafe { PostQuitMessage(0) };
