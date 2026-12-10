@@ -71,10 +71,17 @@ jobs:
       - name: Unit tests
         run: cargo test --release --locked
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
-        with:
-          tool: cargo-audit
+      # Pinned and verified by hash. Unpacked with PowerShell, since some
+      # runners have no unzip.
+      - name: Install cargo-audit 0.23.0
+        run: |
+          $name = "cargo-audit-x86_64-pc-windows-msvc-v0.23.0"
+          $file = "$env:RUNNER_TEMP\cargo-audit.zip"
+          Invoke-WebRequest "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/$name.zip" -OutFile $file
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4") { throw "cargo-audit download hash mismatch: $hash" }
+          Expand-Archive $file "$env:RUNNER_TEMP\cargo-audit"
+          "$env:RUNNER_TEMP\cargo-audit\$name" >> $env:GITHUB_PATH
 
       - name: Scan dependencies for known vulnerabilities
         run: cargo audit
