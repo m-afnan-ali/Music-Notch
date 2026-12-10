@@ -136,6 +136,7 @@ jobs:
 
       # Install, check, uninstall, check - on a clean machine, every build.
       - name: Test installer
+        timeout-minutes: 10
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           $dir = "$env:LOCALAPPDATA\Programs\Music Notch"
@@ -158,7 +159,9 @@ jobs:
           $old = Start-Process $exe -PassThru
           Start-Sleep 3
           if ($old.HasExited) { throw "The installed app did not stay open" }
-          Start-Process "dist\Music-Notch-Setup-$v.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # (Not -Wait: that would also wait for the reopened app, forever.)
+          $setup = Start-Process "dist\Music-Notch-Setup-$v.exe" -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if (-not $setup.WaitForExit(120000)) { throw "Silent update did not finish" }
           Start-Sleep 3
           $new = Get-Process music-notch -ErrorAction SilentlyContinue
           if (-not $new -or $new.Id -eq $old.Id) { throw "Silent update did not reopen the app" }
