@@ -10,6 +10,8 @@ mod fullscreen;
 mod gfx;
 mod media;
 mod notch;
+#[cfg(feature = "record")]
+mod record;
 mod settings;
 mod tour;
 mod volume;
@@ -1055,6 +1057,12 @@ fn snapshot(a: &mut App) {
     }
     let Some(dir) = a.snapshot.clone() else { return };
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(feature = "record")]
+    if std::env::args().any(|x| x == "--record") {
+        let failed = record::run(&a.gfx, &dir).is_err();
+        unsafe { PostQuitMessage(failed as i32) };
+        return;
+    }
     let demo = std::env::args().any(|x| x == "--demo");
     // Demo screenshots use default settings rather than the user's own (never saved;
     // the app quits right after).

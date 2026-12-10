@@ -70,15 +70,26 @@ Root: HKCU; Subkey: "{#ApprovedKey}"; ValueType: binary; ValueName: "MusicNotch"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; A silent update (winget) closes the running notch, so bring it back.
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: ClosedBySilentUpdate
 
 [Code]
+var
+  WasRunning: Boolean;
+
 procedure StopRunningApp();
 var
   Code: Integer;
 begin
   { The notch has no regular window to close, so end it directly. }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  WasRunning := Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code)
+    and (Code = 0);
   Sleep(300);
+end;
+
+function ClosedBySilentUpdate(): Boolean;
+begin
+  Result := WasRunning and WizardSilent();
 end;
 
 procedure RemoveStartupEntry();

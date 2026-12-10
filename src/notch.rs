@@ -2271,6 +2271,12 @@ impl Notch {
         self.vis.reset(0.0, 1.0);
     }
 
+    /// Screen to window coordinates, for scripted input.
+    #[cfg(feature = "record")]
+    pub fn to_client(&self, sx: i32, sy: i32) -> (i32, i32) {
+        (sx - self.pos.0 - self.shown.0, sy - self.pos.1 - self.shown.1)
+    }
+
     /// Which edges of the screen it sits on: (top, bottom, left or right).
     pub fn edges(&self) -> (bool, bool, bool) {
         (self.e_top, self.e_bottom, self.e_left || self.e_right)

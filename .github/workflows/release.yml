@@ -151,7 +151,18 @@ jobs:
           if ((Get-ItemProperty $uninst).DisplayVersion -ne $v) { throw "Apps & features entry missing or wrong version" }
           if ((Get-ItemProperty $run).MusicNotch -ne "`"$exe`"") { throw "Startup entry missing" }
           if ((Get-Item $exe).VersionInfo.ProductVersion -ne $v) { throw "Installed exe has the wrong version" }
+          if (Get-Process music-notch -ErrorAction SilentlyContinue) { throw "A silent first install should not open the app" }
           Write-Host "Install OK"
+
+          # A silent update closes the running app and must open it again.
+          $old = Start-Process $exe -PassThru
+          Start-Sleep 3
+          if ($old.HasExited) { throw "The installed app did not stay open" }
+          Start-Process "dist\Music-Notch-Setup-$v.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          Start-Sleep 3
+          $new = Get-Process music-notch -ErrorAction SilentlyContinue
+          if (-not $new -or $new.Id -eq $old.Id) { throw "Silent update did not reopen the app" }
+          Write-Host "Update OK"
 
           Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }

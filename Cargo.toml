@@ -51,6 +51,10 @@ features = [
   "Win32_UI_Input_KeyboardAndMouse",
 ]
 
+[features]
+# Developer only: records the README animation (see tools/make_gif.py).
+record = []
+
 [build-dependencies]
 embed-resource = "3"
 

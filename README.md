@@ -6,11 +6,7 @@
 
 A now-playing notch for Windows.
 
-<img src="docs/notch-collapsed.png" width="400" alt="The notch, closed">
-
-<img src="docs/notch-expanded.png" width="540" alt="The notch, open">
-
-<img src="docs/notch-visualizer.png" width="400" alt="The notch with the visualizer on">
+<img src="docs/demo.gif" width="480" alt="Opening the notch, seeking, skipping a song and changing the volume">
 
 </div>
 

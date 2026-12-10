@@ -3,6 +3,11 @@
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Updating silently (for example with winget) now reopens the notch if it was running.
+
 ## [1.4.0] - 2026-12-10
 
 ### Changed
