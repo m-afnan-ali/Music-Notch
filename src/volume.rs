@@ -49,12 +49,7 @@ impl Volume {
                 }
                 return Some((level, true));
             }
-            let ep: IAudioEndpointVolume = self
-                .enumerator()?
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-                .ok()?
-                .Activate(CLSCTX_ALL, None)
-                .ok()?;
+            let ep = self.endpoint()?;
             let level = (ep.GetMasterVolumeLevelScalar().ok()? + delta).clamp(0.0, 1.0);
             if delta != 0.0 {
                 let _ = ep.SetMasterVolumeLevelScalar(level, std::ptr::null());
@@ -78,15 +73,17 @@ impl Volume {
                 }
                 return Some(muted);
             }
-            let ep: IAudioEndpointVolume = self
-                .enumerator()?
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-                .ok()?
-                .Activate(CLSCTX_ALL, None)
-                .ok()?;
+            let ep = self.endpoint()?;
             let muted = !ep.GetMute().ok()?.as_bool();
             let _ = ep.SetMute(muted, std::ptr::null());
             Some(muted)
+        }
+    }
+
+    /// The default speakers' volume control.
+    fn endpoint(&mut self) -> Option<IAudioEndpointVolume> {
+        unsafe {
+            self.enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?.Activate(CLSCTX_ALL, None).ok()
         }
     }
 

@@ -74,6 +74,14 @@ impl Config {
         // A real settings file is a few hundred bytes; ignore anything huge.
         let small = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() <= 64 * 1024);
         let Some(text) = path().filter(small).and_then(|p| fs::read_to_string(p).ok()) else { return c };
+        c.parse(&text);
+        c
+    }
+
+    /// Reads settings text over the current values. Anything unknown or out of
+    /// range is ignored or clamped, so a damaged file can't break the app.
+    fn parse(&mut self, text: &str) {
+        let c = self;
         // Settings from before the tour existed: not a new install.
         c.tour_done = true;
         for line in text.lines() {
@@ -110,7 +118,6 @@ impl Config {
                 _ => {}
             }
         }
-        c
     }
 
     pub fn save(&self) {
@@ -126,7 +133,12 @@ impl Config {
             b(self.animate_bars), b(self.locked), self.idle_view, b(self.wave_timeline), b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"), b(self.tour_done)
         );
-        let _ = fs::write(p, text);
+        // Write a copy, then swap it in: a crash or full disk mid-save can't
+        // leave a half-written settings file.
+        let tmp = p.with_extension("ini.tmp");
+        if fs::write(&tmp, text).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
     }
 }
 
@@ -247,6 +259,44 @@ pub mod autostart {
         }
         if approval().is_none() {
             write_approval();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_it_saves() {
+        let mut c = Config::default();
+        c.parse("anchor=2\nscale=120\nlocked=1\nhide_apps=Game.exe|tool.exe\nmonitor=\\\\.\\DISPLAY2");
+        assert_eq!((c.anchor, c.scale, c.locked), (2, 120, true));
+        assert_eq!(c.hide_apps, ["game.exe", "tool.exe"]);
+        assert_eq!(c.monitor, "\\\\.\\DISPLAY2");
+    }
+
+    #[test]
+    fn damaged_files_stay_in_range() {
+        let mut c = Config::default();
+        c.parse("anchor=-5\nscale=99999\nopacity=0\ny_off=-1\nidle_view=7\nx_off=2147483647\nhide_apps=..\\x.exe|c:/y.exe|a.dll|ok.exe");
+        assert_eq!((c.anchor, c.scale, c.opacity, c.y_off, c.idle_view), (0, 160, 30, 0, 1));
+        assert_eq!(c.x_off, 100_000);
+        assert_eq!(c.hide_apps, ["ok.exe"]);
+        // Random junk never panics and never escapes the limits.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let line: String = (0..40)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    b"anchorscale=opacity|monitor\n-019.exe\\\0\x7f"[(seed % 35) as usize] as char
+                })
+                .collect();
+            c.parse(&line);
+            assert!((0..=2).contains(&c.anchor) && (70..=160).contains(&c.scale) && (30..=100).contains(&c.opacity));
+            assert!(c.monitor.chars().count() <= 64 && c.hide_apps.len() <= MAX_HIDE_APPS);
         }
     }
 }

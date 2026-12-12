@@ -126,10 +126,14 @@ impl Gfx {
     /// Returns premultiplied BGRA pixels.
     pub fn decode_square(&self, bytes: &[u8], px: u32) -> Option<(Vec<u8>, u32)> {
         unsafe {
+            // Cover art comes from other apps and web pages, so only Windows'
+            // own decoders for common formats ever see it. Not codecs other
+            // software installed, nor rarer formats (HEIF, RAW, TIFF...).
+            let format = image_format(bytes)?;
             let stream = self.wic.CreateStream().ok()?;
             stream.InitializeFromMemory(bytes).ok()?;
-            let dec =
-                self.wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+            let dec = self.wic.CreateDecoder(&format, &GUID_VendorMicrosoftBuiltIn).ok()?;
+            dec.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
             let frame = dec.GetFrame(0).ok()?;
             let (mut w, mut h) = (0u32, 0u32);
             frame.GetSize(&mut w, &mut h).ok()?;
@@ -168,6 +172,7 @@ impl Gfx {
         }
     }
 
+    #[cfg(feature = "dev")]
     /// Writes premultiplied BGRA pixels to a PNG file (used for screenshots).
     pub fn save_png(&self, w: u32, h: u32, stride: u32, pixels: &[u8], path: &str) -> Result<()> {
         unsafe {
@@ -176,6 +181,7 @@ impl Gfx {
         }
     }
 
+    #[cfg(feature = "dev")]
     pub fn save_source(&self, src: &IWICBitmapSource, w: u32, h: u32, path: &str) -> Result<()> {
         unsafe {
             let stream = self.wic.CreateStream()?;
@@ -194,6 +200,18 @@ impl Gfx {
             enc.Commit()
         }
     }
+}
+
+/// The container format of an image, if it is one we decode.
+fn image_format(b: &[u8]) -> Option<GUID> {
+    Some(match b {
+        [0xFF, 0xD8, 0xFF, ..] => GUID_ContainerFormatJpeg,
+        [0x89, b'P', b'N', b'G', ..] => GUID_ContainerFormatPng,
+        [b'G', b'I', b'F', b'8', ..] => GUID_ContainerFormatGif,
+        [b'B', b'M', ..] => GUID_ContainerFormatBmp,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => GUID_ContainerFormatWebp,
+        _ => return None,
+    })
 }
 
 /// The first installed font family from `names`.
@@ -477,4 +495,66 @@ pub fn pick_monitor(cfg: &Config) -> Mon {
             primary: true,
             dpi: 96,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_only_common_formats() {
+        assert_eq!(image_format(b"\xFF\xD8\xFF\xE0rest"), Some(GUID_ContainerFormatJpeg));
+        assert_eq!(image_format(b"\x89PNG\r\n"), Some(GUID_ContainerFormatPng));
+        assert_eq!(image_format(b"RIFF1234WEBPVP8 "), Some(GUID_ContainerFormatWebp));
+        assert_eq!(image_format(b"\0\0\0\x18ftypheic"), None); // HEIF
+        assert_eq!(image_format(b"II*\0"), None); // TIFF and most RAW
+        assert_eq!(image_format(b""), None);
+    }
+
+    /// 8 × 8 test images (small art is scaled to 16, not to the size asked for).
+    const PNG: &str = "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc00000009704859730000000100000001004f25c4d60000004549444154789c9d8e410a80400c0367c087edd3d69fe9cbb2b48808e2c539a429211081806935b7df686284c4d2761598d4f340bd1a6f7e04014e679d2161b0d7cee3b3b10035c0181b3c582ec40000000049454e44ae426082";
+    const JPG: &str = "ffd8ffe000104a46494600010200000100010000fffe000f4c61766336332e312e31303200ffdb0043000814141714171b1b1b1b1b1b201e20212121202020202121212424242a2a2a2424242121242428282a2a2e2f2e2b2b2a2b2f2f3232323c3c3939464648565667ffc4006a0001000000000000000000000000000000050101010000000000000000000000000000020310000202020105010000000000000000000201110400210312b28334132211000102030607010000000000000000000111120203000413142122328151429105353134ffc00011080008000803011200021200031200ffda000c03010002110311003f0034572d5aa887f2682bfc1e8a0d89338994a5a5d53a285895af5abf8bb4b0fe8bac2745e629ba176b5ee6bd35b77229e74bc17db671aa088c56997679897a93047020cda26894a40692124a152418612731538bdff7afffd9";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn crc32(b: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &x in b {
+            c ^= x as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            }
+        }
+        !c
+    }
+
+    /// Broken and hostile cover art: never a crash, never a giant decode.
+    #[test]
+    fn survives_bad_cover_art() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let g = Gfx::new().unwrap();
+        for img in [unhex(PNG), unhex(JPG)] {
+            assert_eq!(g.decode_square(&img, 64).map(|(p, n)| (p.len(), n)), Some((16 * 16 * 4, 16)));
+            for n in 0..img.len() {
+                let _ = g.decode_square(&img[..n], 64);
+            }
+            for i in 0..img.len() {
+                for flip in [0x01, 0x80, 0xff] {
+                    let mut bad = img.clone();
+                    bad[i] ^= flip;
+                    let _ = g.decode_square(&bad, 64);
+                }
+            }
+        }
+        // A valid header claiming 60000 × 60000 pixels (a decompression bomb).
+        let mut bomb = unhex(PNG);
+        bomb[16..24].copy_from_slice(&[0, 0, 0xEA, 0x60, 0, 0, 0xEA, 0x60]);
+        let crc = crc32(&bomb[12..29]);
+        bomb[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(g.decode_square(&bomb, 64).is_none());
+    }
 }

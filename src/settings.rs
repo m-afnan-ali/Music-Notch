@@ -13,12 +13,7 @@ use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
-        Dwm::*,
-        Gdi::InvalidateRect,
-        Imaging::*,
     },
-    Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-    Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
     Win32::UI::WindowsAndMessaging::*,
 };
 
@@ -26,6 +21,7 @@ use crate::{
     anim::{lerp, Spring},
     config::Config,
     gfx::*,
+    panel::{inset, mix, switch, text, Panel, CENTER, LEAD, TRAIL},
 };
 
 pub const CLASS: PCWSTR = w!("MusicNotchSettings");
@@ -127,17 +123,11 @@ struct Fonts {
 }
 
 pub struct SettingsWin {
-    pub hwnd: HWND,
-    rt: Option<ID2D1HwndRenderTarget>,
-    brush: Option<ID2D1SolidColorBrush>,
+    pub ui: Panel<Hit>,
     fonts: Option<Fonts>,
     /// The app icon, made for one render target (keyed by its pointer).
     icon: Option<(usize, ID2D1Bitmap)>,
-    k: f32,
-    hits: Vec<(Hit, D2D_RECT_F)>,
     tracks: [D2D_RECT_F; 4],
-    hover: Option<Hit>,
-    pressed: Option<Hit>,
     active: Option<Sl>,
     page: usize,
     nav: Spring,
@@ -147,7 +137,6 @@ pub struct SettingsWin {
     tog: [Spring; 9],
     timer: bool,
     last: Instant,
-    tracking: bool,
     pub startup: bool,
     pub mons: Vec<Mon>,
 }
@@ -167,7 +156,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
 }
 
 impl SettingsWin {
-    fn blank(hwnd: HWND, cfg: &Config, k: f32) -> Self {
+    fn blank(ui: Panel<Hit>, cfg: &Config) -> Self {
         let startup = crate::config::autostart::enabled();
         let mut tog = [Spring::new(0.0, 260.0); 9];
         for (i, t) in tog.iter_mut().enumerate() {
@@ -175,16 +164,10 @@ impl SettingsWin {
             t.reset(v, v);
         }
         Self {
-            hwnd,
-            rt: None,
-            brush: None,
+            ui,
             fonts: None,
             icon: None,
-            k,
-            hits: Vec::new(),
             tracks: [D2D_RECT_F::default(); 4],
-            hover: None,
-            pressed: None,
             active: None,
             page: 0,
             nav: Spring::new(0.0, 320.0),
@@ -194,54 +177,27 @@ impl SettingsWin {
             tog,
             timer: false,
             last: Instant::now(),
-            tracking: false,
             startup,
             mons: monitors(),
         }
     }
 
     pub fn open(cfg: &Config, hinst: HINSTANCE) -> Option<Self> {
-        unsafe {
-            let mon = pick_monitor(cfg);
-            let k = mon.dpi as f32 / 96.0;
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut rc = RECT { left: 0, top: 0, right: (W * k) as i32, bottom: (H * k) as i32 };
-            let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), mon.dpi);
-            let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
-            let wa = mon.work;
-            let x = wa.left + ((wa.right - wa.left) - ww) / 2;
-            let y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                w!("Music Notch Settings"),
-                style,
-                x,
-                y.max(wa.top),
-                ww,
-                wh,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )
-            .ok()?;
-            let dark = BOOL(1);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-            let caption = COLORREF(0x1b1818); // BGR of the sidebar color
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4);
-            let s = Self::blank(hwnd, cfg, GetDpiForWindow(hwnd) as f32 / 96.0);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            Some(s)
-        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        // Caption: the sidebar color, as 0xBBGGRR.
+        let ui = Panel::create(cfg, hinst, CLASS, w!("Music Notch Settings"), style, 0x1b1818, W, H)?;
+        let s = Self::blank(ui, cfg);
+        s.ui.show();
+        Some(s)
     }
 
+    #[cfg(feature = "dev")]
     /// Offscreen instance used for README screenshots.
     pub fn headless(cfg: &Config) -> Self {
-        Self::blank(HWND::default(), cfg, 2.0)
+        Self::blank(Panel::new(HWND::default(), 2.0), cfg)
     }
 
+    #[cfg(feature = "dev")]
     /// Shows a page right away (screenshot mode).
     pub fn show_page(&mut self, page: usize) {
         self.page = page.min(PAGES.len() - 1);
@@ -255,49 +211,9 @@ impl SettingsWin {
         self.tog[8].reset(v, v);
     }
 
-    pub fn invalidate(&self) {
-        if !self.hwnd.is_invalid() {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-    }
-
-    pub fn focus(&self) {
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-    }
-
     pub fn dpi_changed(&mut self, suggested: &RECT) {
-        unsafe {
-            self.k = GetDpiForWindow(self.hwnd) as f32 / 96.0;
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
         self.icon = None;
-        self.resize();
-    }
-
-    pub fn resize(&mut self) {
-        unsafe {
-            if let Some(rt) = &self.rt {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut rc);
-                let _ = rt.Resize(&D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 });
-            }
-        }
-        self.invalidate();
+        self.ui.dpi_changed(suggested);
     }
 
     fn ensure_fonts(&mut self, gfx: &Gfx) {
@@ -317,34 +233,15 @@ impl SettingsWin {
     }
 
     pub fn paint(&mut self, gfx: &Gfx, cfg: &Config) {
-        unsafe {
-            if self.rt.is_none() {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut rc);
-                let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd: self.hwnd,
-                    pixelSize: D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 },
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                };
-                self.rt = gfx.d2d.CreateHwndRenderTarget(&rt_props(true), &hp).ok();
-                self.brush = None;
-                self.icon = None;
-            }
-            let Some(rt) = self.rt.clone() else { return };
-            if self.brush.is_none() {
-                self.brush = rt.CreateSolidColorBrush(&hex(0, 1.0), None).ok();
-            }
-            let Some(b) = self.brush.clone() else { return };
-            rt.BeginDraw();
-            rt.SetTransform(&scale(self.k));
-            self.draw(&rt, &b, gfx, cfg);
-            if rt.EndDraw(None, None).is_err() {
-                self.rt = None;
-            }
+        let Some((rt, b, fresh)) = self.ui.begin(gfx) else { return };
+        if fresh {
+            self.icon = None;
         }
+        unsafe { self.draw(&rt, &b, gfx, cfg) };
+        self.ui.end(&rt);
         if self.animating() && !self.timer {
             unsafe {
-                SetTimer(Some(self.hwnd), T_ANIM, 16, None);
+                SetTimer(Some(self.ui.hwnd), T_ANIM, 16, None);
             }
             self.timer = true;
             self.last = Instant::now();
@@ -352,20 +249,12 @@ impl SettingsWin {
     }
 
     /// Renders the window into a PNG (screenshot mode).
+    #[cfg(feature = "dev")]
     pub fn save_png(&mut self, gfx: &Gfx, cfg: &Config, path: &str) -> Result<()> {
-        unsafe {
-            let (w, h) = ((W * self.k) as u32, (H * self.k) as u32);
-            let bmp = gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))?;
-            let b = rt.CreateSolidColorBrush(&hex(0, 1.0), None)?;
-            self.icon = None;
-            rt.BeginDraw();
-            rt.SetTransform(&scale(self.k));
-            self.draw(&rt, &b, gfx, cfg);
-            rt.EndDraw(None, None)?;
-            self.icon = None;
-            gfx.save_source(&bmp.cast()?, w, h, path)
-        }
+        self.icon = None;
+        let r = crate::panel::render_png(gfx, self.ui.k, W, H, path, |rt, b| unsafe { self.draw(rt, b, gfx, cfg) });
+        self.icon = None;
+        r
     }
 
     fn animating(&self) -> bool {
@@ -389,34 +278,14 @@ impl SettingsWin {
         }
         if !self.animating() {
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ANIM);
+                let _ = KillTimer(Some(self.ui.hwnd), T_ANIM);
             }
             self.timer = false;
         }
-        self.invalidate();
+        self.ui.invalidate();
     }
 
     // ---------------------------------------------------------------- drawing
-
-    unsafe fn text(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        fmt: &IDWriteTextFormat,
-        s: &str,
-        r: D2D_RECT_F,
-        color: u32,
-        alpha: f32,
-        align: DWRITE_TEXT_ALIGNMENT,
-    ) {
-        if let Some(t) = gfx.layout(s, fmt, r.right - r.left, r.bottom - r.top) {
-            let _ = t.l.SetTextAlignment(align);
-            let _ = t.l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            b.SetColor(&hex(color, alpha));
-            rt.DrawTextLayout(v2(r.left, r.top), &t.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        }
-    }
 
     fn font(&self, pick: fn(&Fonts) -> &IDWriteTextFormat) -> Option<IDWriteTextFormat> {
         self.fonts.as_ref().map(|f| pick(f).clone())
@@ -461,7 +330,7 @@ impl SettingsWin {
     /// Group heading above a card; returns where the card starts.
     unsafe fn heading(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, title: &str, y: f32) -> f32 {
         if let Some(f) = self.font(|f| &f.head) {
-            self.text(rt, gfx, b, &f, title, rect(CX + 2.0, y, CW, 20.0), TEXT, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(rt, gfx, b, &f, title, rect(CX + 2.0, y, CW, 20.0), TEXT, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         y + 28.0
     }
@@ -480,11 +349,11 @@ impl SettingsWin {
         let (Some(body), Some(small)) = (self.font(|f| &f.body), self.font(|f| &f.small)) else { return };
         let x = row.left + 18.0;
         if desc.is_empty() {
-            self.text(rt, gfx, b, &body, label, rect(x, row.top, width, row.bottom - row.top), TEXT, 1.0, LEAD);
+            text(rt, gfx, b, &body, label, rect(x, row.top, width, row.bottom - row.top), TEXT, 1.0, LEAD);
         } else {
             let cy = (row.top + row.bottom) / 2.0;
-            self.text(rt, gfx, b, &body, label, rect(x, cy - 20.0, width, 20.0), TEXT, 1.0, LEAD);
-            self.text(rt, gfx, b, &small, desc, rect(x, cy + 1.0, width, 18.0), SUB, 1.0, LEAD);
+            text(rt, gfx, b, &body, label, rect(x, cy - 20.0, width, 20.0), TEXT, 1.0, LEAD);
+            text(rt, gfx, b, &small, desc, rect(x, cy + 1.0, width, 18.0), SUB, 1.0, LEAD);
         }
     }
 
@@ -499,15 +368,9 @@ impl SettingsWin {
         row: D2D_RECT_F,
     ) {
         let (name, desc) = TOGGLES[i];
-        if self.hover == Some(Hit::Toggle(i)) {
+        if self.ui.hover == Some(Hit::Toggle(i)) {
             b.SetColor(&hex(CARD_HOT, 1.0));
-            let hr = D2D_RECT_F {
-                left: row.left + 1.0,
-                top: row.top + 1.0,
-                right: row.right - 1.0,
-                bottom: row.bottom - 1.0,
-            };
-            rt.FillRoundedRectangle(&rr(hr, 7.0), b);
+            rt.FillRoundedRectangle(&rr(inset(row, 1.0), 7.0), b);
         }
         self.row_label(rt, gfx, b, row, name, desc, CW - 150.0);
         let on = toggle_value(cfg, self.startup, i);
@@ -517,23 +380,13 @@ impl SettingsWin {
         let sw = rect(row.right - 18.0 - 40.0, cy - 10.0, 40.0, 20.0);
         if let Some(small) = self.font(|f| &f.body) {
             let label = if on { "On" } else { "Off" };
-            self.text(rt, gfx, b, &small, label, rect(sw.left - 52.0, cy - 10.0, 42.0, 20.0), SUB, 1.0, TRAIL);
+            text(rt, gfx, b, &small, label, rect(sw.left - 52.0, cy - 10.0, 42.0, 20.0), SUB, 1.0, TRAIL);
         }
-        let hot = self.hover == Some(Hit::Toggle(i));
-        // off: outlined track with a grey knob; on: filled accent with a white knob
-        b.SetColor(&hex(mix(if hot { 0x2a2a30 } else { 0x222227 }, ACCENT, t), 1.0));
-        rt.FillRoundedRectangle(&rr(sw, 10.0), b);
-        if t < 0.999 {
-            b.SetColor(&hex(0x8a8a94, 1.0 - t));
-            let inset =
-                D2D_RECT_F { left: sw.left + 0.5, top: sw.top + 0.5, right: sw.right - 0.5, bottom: sw.bottom - 0.5 };
-            rt.DrawRoundedRectangle(&rr(inset, 9.5), b, 1.0, None);
-        }
-        let kr = if hot { 6.0 } else { 5.5 } + t * 0.5;
-        let kx = lerp(sw.left + 10.0, sw.right - 10.0, self.tog[i].value);
-        b.SetColor(&hex(mix(0xc8c8d0, 0xffffff, t), 1.0));
-        rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: kr, radiusY: kr }, b);
-        self.hits.push((Hit::Toggle(i), row));
+        let hot = self.ui.hover == Some(Hit::Toggle(i));
+        let track = if hot { 0x2a2a30 } else { 0x222227 };
+        let knob = if hot { 6.0 } else { 5.5 } + t * 0.5;
+        switch(rt, b, sw, self.tog[i].value, 1.0, track, ACCENT, knob);
+        self.ui.hits.push((Hit::Toggle(i), row));
     }
 
     unsafe fn button(
@@ -546,8 +399,8 @@ impl SettingsWin {
         label: &str,
         color: u32,
     ) {
-        let hov = self.hover == Some(hit);
-        let down = hov && self.pressed == Some(hit);
+        let hov = self.ui.hover == Some(hit);
+        let down = hov && self.ui.pressed == Some(hit);
         b.SetColor(&hex(
             if down {
                 0x2e2e35
@@ -560,12 +413,11 @@ impl SettingsWin {
         ));
         rt.FillRoundedRectangle(&rr(r, 6.0), b);
         b.SetColor(&hex(0x313138, 1.0));
-        let inset = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
-        rt.DrawRoundedRectangle(&rr(inset, 6.0), b, 1.0, None);
+        rt.DrawRoundedRectangle(&rr(inset(r, 0.5), 6.0), b, 1.0, None);
         if let Some(f) = self.font(|f| &f.body) {
-            self.text(rt, gfx, b, &f, label, r, color, 1.0, DWRITE_TEXT_ALIGNMENT_CENTER);
+            text(rt, gfx, b, &f, label, r, color, 1.0, CENTER);
         }
-        self.hits.push((hit, r));
+        self.ui.hits.push((hit, r));
     }
 
     /// A segmented control with a sliding (spring-animated) selection.
@@ -595,10 +447,10 @@ impl SettingsWin {
         for (i, name) in options.iter().enumerate() {
             let r = rect(seg.left + 3.0 + i as f32 * sw, seg.top, sw, h);
             let on = (1.0 - (value - i as f32).abs()).clamp(0.0, 1.0);
-            let hot = self.hover == Some(hit(i as i32));
+            let hot = self.ui.hover == Some(hit(i as i32));
             let c = mix(if hot { 0xc4c4cc } else { SUB }, TEXT, on);
-            self.text(rt, gfx, b, &font, name, r, c, 1.0, DWRITE_TEXT_ALIGNMENT_CENTER);
-            self.hits.push((hit(i as i32), r));
+            text(rt, gfx, b, &font, name, r, c, 1.0, CENTER);
+            self.ui.hits.push((hit(i as i32), r));
         }
     }
 
@@ -618,7 +470,7 @@ impl SettingsWin {
         let cy = (row.top + row.bottom) / 2.0;
         if let Some(f) = self.font(|f| &f.body) {
             let vr = rect(row.right - 18.0 - 64.0, cy - 10.0, 64.0, 20.0);
-            self.text(rt, gfx, b, &f, &format!("{v}{unit}"), vr, SUB, 1.0, TRAIL);
+            text(rt, gfx, b, &f, &format!("{v}{unit}"), vr, SUB, 1.0, TRAIL);
         }
         let tr = D2D_RECT_F {
             left: row.right - 18.0 - 64.0 - 16.0 - 200.0,
@@ -632,7 +484,7 @@ impl SettingsWin {
         rt.FillRoundedRectangle(&rr(tr, 2.0), b);
         b.SetColor(&hex(ACCENT, 1.0));
         rt.FillRoundedRectangle(&rr(D2D_RECT_F { right: kx, ..tr }, 2.0), b);
-        let big = self.hover == Some(Hit::Slider(sl)) || self.active == Some(sl);
+        let big = self.ui.hover == Some(Hit::Slider(sl)) || self.active == Some(sl);
         // Windows-style thumb: a ring with an accent center
         b.SetColor(&hex(0x2a2a30, 1.0));
         rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: 10.0, radiusY: 10.0 }, b);
@@ -642,7 +494,7 @@ impl SettingsWin {
         b.SetColor(&hex(ACCENT, 1.0));
         rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: kr, radiusY: kr }, b);
         self.tracks[sl as usize] = tr;
-        self.hits.push((
+        self.ui.hits.push((
             Hit::Slider(sl),
             D2D_RECT_F { left: tr.left - 12.0, top: row.top, right: tr.right + 12.0, bottom: row.bottom },
         ));
@@ -652,16 +504,16 @@ impl SettingsWin {
         self.ensure_fonts(gfx);
         let Some(f) = &self.fonts else { return };
         let (f_title, f_brand, f_body, f_icons) = (f.title.clone(), f.brand.clone(), f.body.clone(), f.icons.clone());
-        self.hits.clear();
+        self.ui.hits.clear();
         rt.Clear(Some(&hex(BG, 1.0)));
 
         // ---------------- sidebar
         b.SetColor(&hex(SIDE, 1.0));
         rt.FillRectangle(&rect(0.0, 0.0, SIDE_W, H), b);
-        if let Some(icon) = self.app_icon(rt, gfx, (28.0 * self.k).round() as i32) {
+        if let Some(icon) = self.app_icon(rt, gfx, (28.0 * self.ui.k).round() as i32) {
             rt.DrawBitmap(&icon, Some(&rect(22.0, 22.0, 28.0, 28.0)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
-        self.text(rt, gfx, b, &f_brand, "Music Notch", rect(60.0, 22.0, SIDE_W - 70.0, 28.0), TEXT, 1.0, LEAD);
+        text(rt, gfx, b, &f_brand, "Music Notch", rect(60.0, 22.0, SIDE_W - 70.0, 28.0), TEXT, 1.0, LEAD);
 
         let nav_y = |i: f32| 78.0 + i * 40.0;
         self.nav.target = self.page as f32;
@@ -670,14 +522,14 @@ impl SettingsWin {
         rt.FillRoundedRectangle(&rr(rect(12.0, sel_y, SIDE_W - 24.0, 36.0), 6.0), b);
         for (i, (name, glyph)) in PAGES.iter().enumerate() {
             let r = rect(12.0, nav_y(i as f32), SIDE_W - 24.0, 36.0);
-            let hot = self.hover == Some(Hit::Nav(i));
+            let hot = self.ui.hover == Some(Hit::Nav(i));
             if hot && i != self.page {
                 b.SetColor(&hex(0x1f1f24, 1.0));
                 rt.FillRoundedRectangle(&rr(r, 6.0), b);
             }
             let on = i == self.page;
             let c = if on || hot { TEXT } else { 0xb4b4bd };
-            self.text(
+            text(
                 rt,
                 gfx,
                 b,
@@ -688,8 +540,8 @@ impl SettingsWin {
                 1.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             );
-            self.text(rt, gfx, b, &f_body, name, rect(r.left + 46.0, r.top, 130.0, 36.0), c, 1.0, LEAD);
-            self.hits.push((Hit::Nav(i), r));
+            text(rt, gfx, b, &f_body, name, rect(r.left + 46.0, r.top, 130.0, 36.0), c, 1.0, LEAD);
+            self.ui.hits.push((Hit::Nav(i), r));
         }
         // the accent marker slides between items
         let stretch = 1.0 - ((self.nav.value - self.nav.value.round()).abs() * 2.0).min(1.0);
@@ -699,7 +551,7 @@ impl SettingsWin {
 
         // ---------------- page
         let (title, _) = PAGES[self.page];
-        self.text(rt, gfx, b, &f_title, title, rect(CX, 22.0, CW, 40.0), TEXT, 1.0, LEAD);
+        text(rt, gfx, b, &f_title, title, rect(CX, 22.0, CW, 40.0), TEXT, 1.0, LEAD);
         let y0 = 84.0;
         match self.page {
             0 => self.page_general(rt, gfx, b, cfg, y0),
@@ -813,7 +665,7 @@ impl SettingsWin {
             } else {
                 D2D_RECT_F { left: pr.left, right: nr.right, ..row }
             };
-            self.text(rt, gfx, b, &f, &label, lr, SUB, 1.0, if many { DWRITE_TEXT_ALIGNMENT_CENTER } else { TRAIL });
+            text(rt, gfx, b, &f, &label, lr, SUB, 1.0, if many { DWRITE_TEXT_ALIGNMENT_CENTER } else { TRAIL });
         }
 
         let y = self.heading(rt, gfx, b, "Movement", rows[3].bottom + 24.0);
@@ -841,7 +693,7 @@ impl SettingsWin {
         let Some(body) = self.font(|f| &f.body) else { return };
         for (row, (what, how)) in rows.into_iter().zip(SHORTCUTS) {
             self.row_label(rt, gfx, b, row, what, "", 220.0);
-            self.text(
+            text(
                 rt,
                 gfx,
                 b,
@@ -869,8 +721,8 @@ impl SettingsWin {
                 None,
             );
         }
-        self.text(rt, gfx, b, &title, "Music Notch", rect(r.left + 90.0, r.top + 22.0, 300.0, 22.0), TEXT, 1.0, LEAD);
-        self.text(
+        text(rt, gfx, b, &title, "Music Notch", rect(r.left + 90.0, r.top + 22.0, 300.0, 22.0), TEXT, 1.0, LEAD);
+        text(
             rt,
             gfx,
             b,
@@ -882,10 +734,10 @@ impl SettingsWin {
             LEAD,
         );
         // author credit: opens the project page
-        let hot = self.hover == Some(Hit::Credit);
+        let hot = self.ui.hover == Some(Hit::Credit);
         let cr = rect(r.right - 18.0 - 160.0, r.top, 160.0, r.bottom - r.top);
-        self.text(rt, gfx, b, &body, AUTHOR_CREDIT, cr, if hot { ACCENT } else { SUB }, 1.0, TRAIL);
-        self.hits.push((
+        text(rt, gfx, b, &body, AUTHOR_CREDIT, cr, if hot { ACCENT } else { SUB }, 1.0, TRAIL);
+        self.ui.hits.push((
             Hit::Credit,
             D2D_RECT_F { left: cr.right - 80.0, top: r.top + 30.0, bottom: r.bottom - 30.0, ..cr },
         ));
@@ -909,7 +761,7 @@ impl SettingsWin {
     /// A larger copy of the app icon for the About page (not cached: rarely drawn).
     unsafe fn big_icon(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx) -> Option<ID2D1Bitmap> {
         let saved = self.icon.take();
-        let bmp = self.app_icon(rt, gfx, (56.0 * self.k).round() as i32);
+        let bmp = self.app_icon(rt, gfx, (56.0 * self.ui.k).round() as i32);
         self.icon = saved;
         bmp
     }
@@ -930,14 +782,6 @@ impl SettingsWin {
         }
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hits.iter().rev().find(|(_, r)| contains(r, x, y)).map(|(h, _)| *h)
-    }
-
-    fn logical(&self, x: i32, y: i32) -> (f32, f32) {
-        (x as f32 / self.k, y as f32 / self.k)
-    }
-
     fn value_at(&self, cfg: &Config, sl: Sl, x: f32) -> i32 {
         let tr = self.tracks[sl as usize];
         let (lo, hi) = self.range(cfg, sl);
@@ -950,43 +794,25 @@ impl SettingsWin {
     }
 
     pub fn on_move(&mut self, x: i32, y: i32, cfg: &Config) -> Action {
-        let (lx, ly) = self.logical(x, y);
-        if !self.tracking {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
-            self.tracking = true;
-        }
+        let (lx, ly) = self.ui.logical(x, y);
         if let Some(sl) = self.active {
+            self.ui.track();
             return Action::Slider(sl, self.value_at(cfg, sl, lx), false);
         }
-        let h = self.hit(lx, ly);
-        if h != self.hover {
-            self.hover = h;
-            self.invalidate();
-        }
+        self.ui.mouse_move(lx, ly);
         Action::None
     }
 
     pub fn on_leave(&mut self) {
-        self.tracking = false;
-        if self.active.is_none() {
-            self.hover = None;
-            self.invalidate();
-        }
+        // While a slider is dragged it keeps its highlight.
+        self.ui.mouse_leave(self.active.is_none());
     }
 
     pub fn on_down(&mut self, x: i32, y: i32, cfg: &Config) -> Action {
-        let (lx, ly) = self.logical(x, y);
-        let h = self.hit(lx, ly);
-        self.pressed = h;
-        self.invalidate();
+        let (lx, ly) = self.ui.logical(x, y);
+        let h = self.ui.hit(lx, ly);
+        self.ui.pressed = h;
+        self.ui.invalidate();
         if let Some(Hit::Slider(sl)) = h {
             self.active = Some(sl);
             return Action::Slider(sl, self.value_at(cfg, sl, lx), false);
@@ -995,25 +821,20 @@ impl SettingsWin {
     }
 
     pub fn on_up(&mut self, x: i32, y: i32, cfg: &Config) -> Action {
-        let (lx, ly) = self.logical(x, y);
+        let (lx, ly) = self.ui.logical(x, y);
         if let Some(sl) = self.active.take() {
-            self.pressed = None;
-            self.invalidate();
+            self.ui.pressed = None;
+            self.ui.invalidate();
             return Action::Slider(sl, self.value_at(cfg, sl, lx), true);
         }
-        let h = self.hit(lx, ly);
-        let p = self.pressed.take();
-        self.invalidate();
-        if h.is_none() || h != p {
-            return Action::None;
-        }
-        match h.unwrap() {
+        let Some(h) = self.ui.click(lx, ly) else { return Action::None };
+        match h {
             Hit::Nav(i) => {
                 if i != self.page {
                     self.page = i;
-                    self.hover = None;
+                    self.ui.hover = None;
                     self.active = None;
-                    self.invalidate();
+                    self.ui.invalidate();
                 }
                 Action::None
             }
@@ -1032,7 +853,7 @@ impl SettingsWin {
     }
 
     pub fn on_wheel(&mut self, delta: i32, cfg: &Config) -> Action {
-        let Some(Hit::Slider(sl)) = self.hover else { return Action::None };
+        let Some(Hit::Slider(sl)) = self.ui.hover else { return Action::None };
         let step = match sl {
             Sl::X | Sl::Y => 4,
             _ => 1,
@@ -1050,16 +871,4 @@ fn slider_value(cfg: &Config, sl: Sl) -> i32 {
         Sl::Scale => cfg.scale,
         Sl::Opacity => cfg.opacity,
     }
-}
-
-const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
-const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
-
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| {
-        let x = ((a >> s) & 255) as f32;
-        let y = ((b >> s) & 255) as f32;
-        (lerp(x, y, t).round() as u32) << s
-    };
-    ch(16) | ch(8) | ch(0)
 }

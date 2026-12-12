@@ -30,8 +30,10 @@ The installer upgrades in place, so updating is just running the newest setup.
   CI fails the build if any of these go missing.
 - **No runtime dependencies to plant**: the C runtime is linked statically.
 - **Untrusted input is bounded**: song text from other apps is stripped of control and text-direction-spoofing
-  characters and capped in length; cover art is size- and dimension-limited before decoding; the settings file
-  is size-limited and every value is clamped.
+  characters and capped in length; cover art is size- and dimension-limited, and only Windows' built-in decoders
+  for JPEG, PNG, GIF, BMP and WebP ever see it (never codecs other software installed); the settings file
+  is size-limited and every value is clamped. Unit tests feed it corrupted images and damaged settings files.
+- **Nothing for developers ships**: screenshot and recording tools are only in builds made with `--features dev`.
 - **Written in Rust**, with `unsafe` limited to Windows API calls.
 
 ## Verifying a download

@@ -10,7 +10,8 @@ mod fullscreen;
 mod gfx;
 mod media;
 mod notch;
-#[cfg(feature = "record")]
+mod panel;
+#[cfg(feature = "dev")]
 mod record;
 mod settings;
 mod tour;
@@ -102,10 +103,13 @@ fn xy(lp: LPARAM) -> (i32, i32) {
 }
 
 fn main() {
+    #[cfg(feature = "dev")]
     let snapshot = {
         let args: Vec<String> = std::env::args().collect();
         args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1).cloned())
     };
+    #[cfg(not(feature = "dev"))]
+    let snapshot: Option<String> = None;
 
     unsafe {
         // Security first: any DLL loaded from now on comes from System32 only,
@@ -115,10 +119,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Single instance.
         let _mutex = CreateMutexW(None, true, w!("Local\\MusicNotch.SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS
-            && snapshot.is_none()
-            && std::env::var_os("MUSIC_NOTCH_VOLPROBE").is_none()
-        {
+        if GetLastError() == ERROR_ALREADY_EXISTS && snapshot.is_none() {
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -298,7 +299,7 @@ unsafe fn tray(a: &App, op: NOTIFY_ICON_MESSAGE) {
 
 fn open_settings(a: &mut App) {
     if let Some(s) = &a.settings {
-        s.focus();
+        s.ui.focus();
         return;
     }
     a.settings = SettingsWin::open(&a.cfg, a.hinst);
@@ -306,7 +307,7 @@ fn open_settings(a: &mut App) {
 
 fn open_tour(a: &mut App) {
     if let Some(t) = &a.tour {
-        t.focus();
+        t.ui.focus();
         return;
     }
     a.tour = Tour::open(&a.cfg, a.hinst);
@@ -357,7 +358,7 @@ fn apply_tour(a: &mut App, act: TourAction) {
             unsafe {
                 // Posted, not destroyed here: WM_DESTROY needs the app state,
                 // which is still borrowed at this point.
-                let _ = PostMessageW(Some(t.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(t.ui.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -496,7 +497,7 @@ fn refresh_notch(a: &mut App) {
     a.notch.update_targets(&a.cfg);
     a.notch.render(&a.gfx, &a.cfg);
     if let Some(s) = &a.settings {
-        s.invalidate();
+        s.ui.invalidate();
     }
 }
 
@@ -579,7 +580,7 @@ unsafe fn show_menu(host: HWND) {
             a.cfg.locked ^= true;
             a.cfg.save();
             if let Some(s) = &a.settings {
-                s.invalidate();
+                s.ui.invalidate();
             }
         }
         4 => toggle_hidden(a),
@@ -662,6 +663,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         );
                     }
                 }
+                #[cfg(feature = "dev")]
                 T_SNAPSHOT => snapshot(a),
                 T_FSCHECK => {
                     check_fullscreen(a);
@@ -705,17 +707,6 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_APP_MEDIA => {
             let done = with_app(|a| {
                 let t = a.media.shared.lock().map(|t| t.clone()).unwrap_or_default();
-                // Dev check: which app's volume would scrolling control? (read-only)
-                if t.active && std::env::var_os("MUSIC_NOTCH_VOLPROBE").is_some() {
-                    let r = a.volume.nudge(&t.app, 0.0);
-                    let line = format!(
-                        "app={} result={:?}
-",
-                        t.app, r
-                    );
-                    let _ = std::fs::write(std::env::temp_dir().join("music-notch-volprobe.txt"), line);
-                    PostQuitMessage(0);
-                }
                 a.notch.on_media(&a.gfx, &a.cfg, t);
             });
             if done.is_none() {
@@ -828,22 +819,36 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+/// Paints a window that draws itself with Direct2D.
+unsafe fn paint(hwnd: HWND, f: impl FnOnce(&mut App)) -> LRESULT {
+    let mut ps = PAINTSTRUCT::default();
+    BeginPaint(hwnd, &mut ps);
+    with_app(f);
+    let _ = EndPaint(hwnd, &ps);
+    LRESULT(0)
+}
+
+/// Keeps getting the mouse while its button is held, even outside the window.
+unsafe fn capture(hwnd: HWND, msg: u32) {
+    if msg == WM_LBUTTONDOWN {
+        SetCapture(hwnd);
+    } else if msg == WM_LBUTTONUP {
+        let _ = ReleaseCapture();
+    }
+}
+
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            with_app(|a| {
+            return paint(hwnd, |a| {
                 if let Some(s) = a.settings.as_mut() {
                     s.paint(&a.gfx, &a.cfg);
                 }
-            });
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
+            })
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
-            with_app(|a| a.settings.as_mut().map(|s| s.resize()));
+            with_app(|a| a.settings.as_mut().map(|s| s.ui.resize()));
             return LRESULT(0);
         }
         WM_TIMER => {
@@ -852,11 +857,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = xy(lp);
-            if msg == WM_LBUTTONDOWN {
-                SetCapture(hwnd);
-            } else if msg == WM_LBUTTONUP {
-                let _ = ReleaseCapture();
-            }
+            capture(hwnd, msg);
             with_app(|a| {
                 let Some(s) = a.settings.as_mut() else { return };
                 let act = match msg {
@@ -905,19 +906,15 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            with_app(|a| {
+            return paint(hwnd, |a| {
                 if let Some(t) = a.tour.as_mut() {
                     t.paint(&a.gfx, &a.cfg);
                 }
-            });
-            let _ = EndPaint(hwnd, &ps);
-            return LRESULT(0);
+            })
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.resize()));
+            with_app(|a| a.tour.as_mut().map(|t| t.ui.resize()));
             return LRESULT(0);
         }
         WM_MOVE => {
@@ -935,11 +932,7 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = xy(lp);
-            if msg == WM_LBUTTONDOWN {
-                SetCapture(hwnd);
-            } else if msg == WM_LBUTTONUP {
-                let _ = ReleaseCapture();
-            }
+            capture(hwnd, msg);
             with_app(|a| {
                 let Some(t) = a.tour.as_mut() else { return };
                 let act = match msg {
@@ -1031,7 +1024,7 @@ unsafe extern "system" fn practice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             SetCapture(hwnd);
             with_app(|a| {
                 if let Some(t) = a.tour.as_mut() {
-                    t.focus();
+                    t.ui.focus();
                     t.practice_down(x, y);
                 }
             });
@@ -1049,6 +1042,7 @@ unsafe extern "system" fn practice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     LRESULT(0)
 }
 
+#[cfg(feature = "dev")]
 /// `--snapshot <dir>`: renders the notch (collapsed + expanded) and the
 /// settings window to PNGs, then exits. Used for README screenshots.
 fn snapshot(a: &mut App) {
@@ -1057,7 +1051,6 @@ fn snapshot(a: &mut App) {
     }
     let Some(dir) = a.snapshot.clone() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    #[cfg(feature = "record")]
     if std::env::args().any(|x| x == "--record") {
         let failed = record::run(&a.gfx, &dir).is_err();
         unsafe { PostQuitMessage(failed as i32) };
@@ -1094,11 +1087,6 @@ fn snapshot(a: &mut App) {
     a.notch.settle();
     a.notch.render(&a.gfx, &a.cfg);
     a.notch.save_png(&a.gfx, &format!("{dir}\\notch-volume.png"));
-    // Feedback after clicking a non-expanding notch to pause.
-    a.notch.show_hud(Hud::Play(false));
-    a.notch.settle();
-    a.notch.render(&a.gfx, &a.cfg);
-    a.notch.save_png(&a.gfx, &format!("{dir}\\notch-paused.png"));
     a.notch.clear_hud();
     // Hover drawer (expand-on-hover off), in both collapsed views, and the mute message.
     let saved_expand = a.cfg.expand_on_hover;

@@ -14,14 +14,10 @@ use windows::{
     Win32::Graphics::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
-        Dwm::*,
-        Gdi::{ClientToScreen, InvalidateRect},
-        Imaging::*,
+        Dwm::DwmFlush,
+        Gdi::ClientToScreen,
     },
-    Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
-    Win32::UI::Input::KeyboardAndMouse::{
-        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
-    },
+    Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT},
     Win32::UI::WindowsAndMessaging::*,
 };
 
@@ -31,6 +27,7 @@ use crate::{
     gfx::*,
     media::Cmd,
     notch::{Hud, Notch, DEMO_SONGS},
+    panel::{inset, mix, switch, text, Panel, CENTER, LEAD, TRAIL},
     settings::Action,
 };
 
@@ -138,7 +135,7 @@ pub enum TourAction {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Hit {
+pub enum Hit {
     Next,
     Back,
     Skip,
@@ -198,19 +195,12 @@ impl Practice {
 }
 
 pub struct Tour {
-    pub hwnd: HWND,
-    rt: Option<ID2D1HwndRenderTarget>,
-    brush: Option<ID2D1SolidColorBrush>,
+    pub ui: Panel<Hit>,
     fonts: Option<Fonts>,
     pics: Option<Pics>,
-    k: f32,
     step: usize,
     pos: Spring,
     sw: Spring,
-    hits: Vec<(Hit, D2D_RECT_F)>,
-    hover: Option<Hit>,
-    pressed: Option<Hit>,
-    tracking: bool,
     last: Instant,
     pub startup: bool,
     practice: Option<Practice>,
@@ -230,25 +220,18 @@ pub struct Tour {
 }
 
 impl Tour {
-    fn blank(hwnd: HWND, k: f32) -> Self {
+    fn blank(ui: Panel<Hit>) -> Self {
         let startup = crate::config::autostart::enabled();
         let v = if startup { 1.0 } else { 0.0 };
         let mut sw = Spring::new(v, 260.0);
         sw.reset(v, v);
         Self {
-            hwnd,
-            rt: None,
-            brush: None,
+            ui,
             fonts: None,
             pics: None,
-            k,
             step: 0,
             pos: Spring::new(0.0, 210.0),
             sw,
-            hits: Vec::new(),
-            hover: None,
-            pressed: None,
-            tracking: false,
             last: Instant::now(),
             startup,
             practice: None,
@@ -283,7 +266,7 @@ impl Tour {
             (cfg.locked, cfg.expand_on_hover) = (true, false);
         }
         self.last = Instant::now();
-        self.invalidate();
+        self.ui.invalidate();
     }
 
     /// Choosing the full player ends drag-to-skip. If the lock was only there
@@ -298,38 +281,12 @@ impl Tour {
     }
 
     pub fn open(cfg: &Config, hinst: HINSTANCE) -> Option<Self> {
-        unsafe {
-            let mon = pick_monitor(cfg);
-            let k = mon.dpi as f32 / 96.0;
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-            let mut rc = RECT { left: 0, top: 0, right: (W * k) as i32, bottom: (H * k) as i32 };
-            let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), mon.dpi);
-            let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
-            let wa = mon.work;
-            let x = wa.left + ((wa.right - wa.left) - ww) / 2;
-            let y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                w!("Welcome to Music Notch"),
-                style,
-                x,
-                y.max(wa.top),
-                ww,
-                wh,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )
-            .ok()?;
-            let dark = BOOL(1);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-            let caption = COLORREF(0x131111);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4);
-            let mut t = Self::blank(hwnd, GetDpiForWindow(hwnd) as f32 / 96.0);
-            // Owned by the tour: always right above it, and closed with it.
-            t.practice = CreateWindowExW(
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let ui = Panel::create(cfg, hinst, CLASS, w!("Welcome to Music Notch"), style, 0x131111, W, H)?;
+        let mut t = Self::blank(ui);
+        // Owned by the tour: always right above it, and closed with it.
+        t.practice = unsafe {
+            CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PRACTICE_CLASS,
                 w!("Practice notch"),
@@ -338,25 +295,26 @@ impl Tour {
                 0,
                 1,
                 1,
-                Some(hwnd),
+                Some(t.ui.hwnd),
                 None,
                 Some(hinst),
                 None,
             )
-            .ok()
-            .map(Practice::new);
-            t.snap_styles(cfg);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            Some(t)
         }
+        .ok()
+        .map(Practice::new);
+        t.snap_styles(cfg);
+        t.ui.show();
+        Some(t)
     }
 
+    #[cfg(feature = "dev")]
     /// Offscreen instance used for screenshots.
     pub fn headless() -> Self {
-        Self::blank(HWND::default(), 2.0)
+        Self::blank(Panel::new(HWND::default(), 2.0))
     }
 
+    #[cfg(feature = "dev")]
     /// Poses a step for a screenshot.
     pub fn show_step(&mut self, gfx: &Gfx, cfg: &Config, step: usize) {
         self.step = step.min(STEPS - 1);
@@ -383,7 +341,7 @@ impl Tour {
                 p.notch.show_hud(Hud::Volume(0.64));
             }
             if step == S_MOVE {
-                (p.cfg.x_off, p.cfg.y_off) = ((-60.0 * self.k) as i32, (84.0 * self.k) as i32);
+                (p.cfg.x_off, p.cfg.y_off) = ((-60.0 * self.ui.k) as i32, (84.0 * self.ui.k) as i32);
             }
             p.notch.reposition(&p.cfg);
             p.notch.update_targets(&p.cfg);
@@ -394,52 +352,15 @@ impl Tour {
 
     pub fn set_startup(&mut self, on: bool) {
         self.startup = on;
-        if self.hwnd.is_invalid() {
+        if self.ui.hwnd.is_invalid() {
             let v = if on { 1.0 } else { 0.0 };
             self.sw.reset(v, v);
         }
     }
 
-    pub fn focus(&self) {
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-    }
-
-    fn invalidate(&self) {
-        if !self.hwnd.is_invalid() {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
-        }
-    }
-
-    pub fn resize(&mut self) {
-        unsafe {
-            if let Some(rt) = &self.rt {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut rc);
-                let _ = rt.Resize(&D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 });
-            }
-        }
-        self.invalidate();
-    }
-
     pub fn dpi_changed(&mut self, suggested: &RECT) {
-        unsafe {
-            self.k = GetDpiForWindow(self.hwnd) as f32 / 96.0;
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
         self.pics = None;
-        self.resize();
+        self.ui.dpi_changed(suggested);
     }
 
     // ---------------------------------------------------------------- stage
@@ -447,17 +368,17 @@ impl Tour {
     /// The stage as a screen for the practice notch (physical screen pixels).
     fn stage_screen(&self) -> Option<Mon> {
         let mut o = POINT::default();
-        if !self.hwnd.is_invalid() && !unsafe { ClientToScreen(self.hwnd, &mut o) }.as_bool() {
+        if !self.ui.hwnd.is_invalid() && !unsafe { ClientToScreen(self.ui.hwnd, &mut o) }.as_bool() {
             return None;
         }
-        let px = |v: f32| (v * self.k).round() as i32;
+        let px = |v: f32| (v * self.ui.k).round() as i32;
         let r = RECT {
             left: o.x + px(STAGE_R.left),
             top: o.y + px(STAGE_R.top),
             right: o.x + px(STAGE_R.right),
             bottom: o.y + px(STAGE_R.bottom),
         };
-        Some(Mon { name: String::new(), rect: r, work: r, primary: false, dpi: (self.k * 96.0).round() as u32 })
+        Some(Mon { name: String::new(), rect: r, work: r, primary: false, dpi: (self.ui.k * 96.0).round() as u32 })
     }
 
     /// The tour window moved or changed size: take the notch along.
@@ -528,15 +449,15 @@ impl Tour {
         p.refresh(gfx);
         self.arm_timer();
         self.last = Instant::now();
-        self.invalidate();
+        self.ui.invalidate();
     }
 
     fn arm_timer(&self) {
         unsafe {
             if self.hold_until.is_some() || self.player_until.is_some() {
-                SetTimer(Some(self.hwnd), T_STAGE, 100, None);
+                SetTimer(Some(self.ui.hwnd), T_STAGE, 100, None);
             } else {
-                let _ = KillTimer(Some(self.hwnd), T_STAGE);
+                let _ = KillTimer(Some(self.ui.hwnd), T_STAGE);
             }
         }
     }
@@ -554,7 +475,7 @@ impl Tour {
             self.player_until = None;
             self.player.target = 0.0;
             self.last = now;
-            self.invalidate();
+            self.ui.invalidate();
         }
         self.arm_timer();
     }
@@ -565,7 +486,7 @@ impl Tour {
             self.done[step][task] = true;
             self.checks[step][task].target = 1.0;
             self.last = Instant::now();
-            self.invalidate();
+            self.ui.invalidate();
         }
     }
 
@@ -652,7 +573,7 @@ impl Tour {
             self.player_until = Some(Instant::now() + std::time::Duration::from_millis(2400));
             self.arm_timer();
             self.last = Instant::now();
-            self.invalidate();
+            self.ui.invalidate();
             self.did(S_SOUND, 2);
         }
         if click.dragged {
@@ -711,57 +632,32 @@ impl Tour {
         for c in self.checks.iter_mut().flatten() {
             c.step(dt);
         }
-        unsafe {
-            if self.rt.is_none() {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut rc);
-                let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd: self.hwnd,
-                    pixelSize: D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 },
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                };
-                self.rt = gfx.d2d.CreateHwndRenderTarget(&rt_props(true), &hp).ok();
-                self.brush = None;
-                self.pics = None;
-            }
-            let Some(rt) = self.rt.clone() else { return };
-            if self.brush.is_none() {
-                self.brush = rt.CreateSolidColorBrush(&hex(0, 1.0), None).ok();
-            }
-            let Some(b) = self.brush.clone() else { return };
-            rt.BeginDraw();
-            rt.SetTransform(&scale(self.k));
-            self.draw(&rt, &b, gfx);
-            if rt.EndDraw(None, None).is_err() {
-                self.rt = None;
-            }
-            if self.animating() {
-                // Next frame on the display's next refresh: smooth, and only
-                // while something moves.
-                let _ = DwmFlush();
-                self.invalidate();
-            }
+        let Some((rt, b, fresh)) = self.ui.begin(gfx) else { return };
+        if fresh {
+            self.pics = None;
+        }
+        unsafe { self.draw(&rt, &b, gfx) };
+        self.ui.end(&rt);
+        if self.animating() {
+            // Next frame on the display's next refresh: smooth, and only
+            // while something moves.
+            let _ = unsafe { DwmFlush() };
+            self.ui.invalidate();
         }
     }
 
+    #[cfg(feature = "dev")]
     pub fn save_png(&mut self, gfx: &Gfx, path: &str) -> Result<()> {
-        unsafe {
-            let (w, h) = ((W * self.k) as u32, (H * self.k) as u32);
-            let bmp = gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let rt = gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))?;
-            let b = rt.CreateSolidColorBrush(&hex(0, 1.0), None)?;
-            self.pics = None;
-            rt.BeginDraw();
-            rt.SetTransform(&scale(self.k));
-            self.draw(&rt, &b, gfx);
+        self.pics = None;
+        let r = crate::panel::render_png(gfx, self.ui.k, W, H, path, |rt, b| unsafe {
+            self.draw(rt, b, gfx);
             rt.SetTransform(&identity());
             if let (Some(p), true) = (&self.practice, self.step > 0) {
-                p.notch.blit(&rt);
+                p.notch.blit(rt);
             }
-            rt.EndDraw(None, None)?;
-            self.pics = None;
-            gfx.save_source(&bmp.cast()?, w, h, path)
-        }
+        });
+        self.pics = None;
+        r
     }
 
     // ---------------------------------------------------------------- drawing
@@ -796,29 +692,9 @@ impl Tour {
         }
         self.pics = Some(Pics {
             key,
-            icon: gfx.icon_bitmap(rt, (112.0 * self.k).round() as i32),
-            icon_small: gfx.icon_bitmap(rt, (18.0 * self.k).round() as i32),
+            icon: gfx.icon_bitmap(rt, (112.0 * self.ui.k).round() as i32),
+            icon_small: gfx.icon_bitmap(rt, (18.0 * self.ui.k).round() as i32),
         });
-    }
-
-    unsafe fn text(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        fmt: &IDWriteTextFormat,
-        s: &str,
-        r: D2D_RECT_F,
-        color: u32,
-        alpha: f32,
-        align: DWRITE_TEXT_ALIGNMENT,
-    ) {
-        if let Some(t) = gfx.layout(s, fmt, r.right - r.left, r.bottom - r.top) {
-            let _ = t.l.SetTextAlignment(align);
-            let _ = t.l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            b.SetColor(&hex(color, alpha));
-            rt.DrawTextLayout(v2(r.left, r.top), &t.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
     }
 
     unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, gfx: &Gfx) {
@@ -826,7 +702,7 @@ impl Tour {
         self.ensure_pics(rt, gfx);
         let Some(f) = &self.fonts else { return };
         let (f_title, f_body, f_button, f_tray) = (f.title.clone(), f.body.clone(), f.button.clone(), f.tray.clone());
-        self.hits.clear();
+        self.ui.hits.clear();
         rt.Clear(Some(&hex(BG, 1.0)));
 
         let stage = STAGE_R;
@@ -856,8 +732,8 @@ impl Tour {
             let dx = d * 40.0;
             let hands_on = !DO[i][0].is_empty();
             let body = if hands_on && self.complete(i) { finished } else { todo };
-            self.text(rt, gfx, b, &f_title, title, rect(40.0 + dx, 280.0, W - 80.0, 34.0), TEXT, a, CENTER);
-            self.text(rt, gfx, b, &f_body, body, rect(40.0 + dx, 316.0, W - 80.0, 26.0), SUB, a, CENTER);
+            text(rt, gfx, b, &f_title, title, rect(40.0 + dx, 280.0, W - 80.0, 34.0), TEXT, a, CENTER);
+            text(rt, gfx, b, &f_body, body, rect(40.0 + dx, 316.0, W - 80.0, 26.0), SUB, a, CENTER);
             if hands_on {
                 self.draw_tasks(rt, gfx, b, i, dx, a);
             }
@@ -888,7 +764,7 @@ impl Tour {
             }
             let r = rect(x, cy - 4.0, w, 8.0);
             rt.FillRoundedRectangle(&rr(r, 4.0), b);
-            self.hits.push((Hit::Dot(i), rect(x - 3.0, cy - 10.0, w + 6.0, 20.0)));
+            self.ui.hits.push((Hit::Dot(i), rect(x - 3.0, cy - 10.0, w + 6.0, 20.0)));
             x += w + 6.0;
         }
         let next = match self.step {
@@ -903,9 +779,9 @@ impl Tour {
             self.button(rt, gfx, b, &f_button, Hit::Back, rect(32.0, cy - 18.0, 96.0, 36.0), "Back", false);
         } else {
             let r = rect(32.0, cy - 18.0, 96.0, 36.0);
-            let hot = self.hover == Some(Hit::Skip);
-            self.text(rt, gfx, b, &f_body, "Skip tour", r, if hot { TEXT } else { SUB }, 1.0, LEAD);
-            self.hits.push((Hit::Skip, r));
+            let hot = self.ui.hover == Some(Hit::Skip);
+            text(rt, gfx, b, &f_body, "Skip tour", r, if hot { TEXT } else { SUB }, 1.0, LEAD);
+            self.ui.hits.push((Hit::Skip, r));
         }
     }
 
@@ -944,12 +820,12 @@ impl Tour {
                 let ty = tb.top + 20.0;
                 let mut x = tb.right - 18.0;
                 if let Some(fs) = self.fonts.as_ref().map(|f| f.small.clone()) {
-                    self.text(rt, gfx, b, &fs, "10:24", rect(x - 44.0 + dx, ty - 10.0, 44.0, 20.0), 0xc8c8d0, a, TRAIL);
+                    text(rt, gfx, b, &fs, "10:24", rect(x - 44.0 + dx, ty - 10.0, 44.0, 20.0), 0xc8c8d0, a, TRAIL);
                 }
                 x -= 46.0;
                 for g in ["\u{E767}", "\u{E701}"] {
                     x -= 30.0;
-                    self.text(rt, gfx, b, f_tray, g, rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xc8c8d0, a, CENTER);
+                    text(rt, gfx, b, f_tray, g, rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xc8c8d0, a, CENTER);
                 }
                 x -= 36.0;
                 b.SetColor(&hex(0x2a3138, a));
@@ -966,24 +842,14 @@ impl Tour {
                     );
                 }
                 x -= 34.0;
-                self.text(
-                    rt,
-                    gfx,
-                    b,
-                    f_tray,
-                    "\u{E70E}",
-                    rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0),
-                    0xc8c8d0,
-                    a,
-                    CENTER,
-                );
+                text(rt, gfx, b, f_tray, "\u{E70E}", rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xc8c8d0, a, CENTER);
                 // a label pointing at it
                 let lw = 118.0;
                 let lr = rect(x + 34.0 - lw / 2.0 + dx, tb.top - 44.0, lw, 30.0);
                 b.SetColor(&hex(0x2a3138, a));
                 rt.FillRoundedRectangle(&rr(lr, 6.0), b);
                 if let Some(fs) = self.fonts.as_ref().map(|f| f.small.clone()) {
-                    self.text(rt, gfx, b, &fs, "Music Notch", lr, TEXT, a, CENTER);
+                    text(rt, gfx, b, &fs, "Music Notch", lr, TEXT, a, CENTER);
                 }
             }
             _ => {}
@@ -1001,9 +867,9 @@ impl Tour {
         rt.FillRoundedRectangle(&rr(r, 8.0), b);
         b.SetColor(&hex(0x46525c, a));
         rt.DrawRoundedRectangle(&rr(r, 8.0), b, 1.0, None);
-        self.text(rt, gfx, b, &f.button, "Your music player", rect(r.left, r.top + 12.0, w, 22.0), TEXT, a, CENTER);
+        text(rt, gfx, b, &f.button, "Your music player", rect(r.left, r.top + 12.0, w, 22.0), TEXT, a, CENTER);
         let sub = "Its window comes to the front";
-        self.text(rt, gfx, b, &f.small, sub, rect(r.left, r.top + 34.0, w, 20.0), 0xb4bcc4, a, CENTER);
+        text(rt, gfx, b, &f.small, sub, rect(r.left, r.top + 34.0, w, 20.0), 0xb4bcc4, a, CENTER);
     }
 
     unsafe fn draw_tasks(
@@ -1039,7 +905,7 @@ impl Tour {
                 rt.DrawLine(p(-1.9, 3.4), p(4.6, -3.4), b, 2.0, None);
             }
             let color = if self.done[step][i] { SUB } else { TEXT };
-            self.text(rt, gfx, b, &f.task, label, rect(r.left + 48.0, r.top, w - 56.0, h), color, a, LEAD);
+            text(rt, gfx, b, &f.task, label, rect(r.left + 48.0, r.top, w - 56.0, h), color, a, LEAD);
         }
     }
 
@@ -1048,13 +914,13 @@ impl Tour {
         let Some(f_task) = self.fonts.as_ref().map(|f| f.task.clone()) else { return };
         let (w, h) = ((W - 64.0 - 24.0) / 3.0, 64.0);
         let r = rect(W - 32.0 - w + dx, 364.0, w, h);
-        b.SetColor(&hex(if self.hover == Some(Hit::Swipe) { 0x222227 } else { 0x1a1a1e }, a));
+        b.SetColor(&hex(if self.ui.hover == Some(Hit::Swipe) { 0x222227 } else { 0x1a1a1e }, a));
         rt.FillRoundedRectangle(&rr(r, 8.0), b);
         let label = "Use this on my notch";
-        self.text(rt, gfx, b, &f_task, label, rect(r.left + 16.0, r.top, w - 84.0, h), TEXT, a, LEAD);
-        draw_switch(rt, b, rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a);
+        text(rt, gfx, b, &f_task, label, rect(r.left + 16.0, r.top, w - 84.0, h), TEXT, a, LEAD);
+        switch(rt, b, rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a, 0x222227, ACCENT, 6.0);
         if a > 0.5 {
-            self.hits.push((Hit::Swipe, r));
+            self.ui.hits.push((Hit::Swipe, r));
         }
     }
 
@@ -1066,7 +932,7 @@ impl Tour {
             let y = 354.0 + (i / 2) as f32 * (ch + gap);
             b.SetColor(&hex(0x1a1a1e, a));
             rt.FillRoundedRectangle(&rr(rect(x, y, cw, ch), 8.0), b);
-            self.text(rt, gfx, b, &f_label, name, rect(x + 14.0, y, 70.0, ch), TEXT, a, LEAD);
+            text(rt, gfx, b, &f_label, name, rect(x + 14.0, y, 70.0, ch), TEXT, a, LEAD);
             let ow = 94.0;
             let x0 = x + cw - 6.0 - ow * 2.0;
             let t = self.styles[i].value;
@@ -1077,11 +943,11 @@ impl Tour {
             for (o, label) in options.iter().enumerate() {
                 let r = rect(x0 + o as f32 * ow, y + 6.0, ow, ch - 12.0);
                 let on = (t > 0.5) == (o == 1);
-                let hot = self.hover == Some(Hit::Style(i, o));
+                let hot = self.ui.hover == Some(Hit::Style(i, o));
                 let inner = rect(r.left + 4.0, r.top, ow - 8.0, ch - 12.0);
-                self.text(rt, gfx, b, &f_opt, label, inner, if on || hot { TEXT } else { SUB }, a, CENTER);
+                text(rt, gfx, b, &f_opt, label, inner, if on || hot { TEXT } else { SUB }, a, CENTER);
                 if a > 0.5 {
-                    self.hits.push((Hit::Style(i, o), r));
+                    self.ui.hits.push((Hit::Style(i, o), r));
                 }
             }
         }
@@ -1091,25 +957,25 @@ impl Tour {
         let Some(f_body) = self.fonts.as_ref().map(|f| f.button.clone()) else { return };
         let x0 = (W - (290.0 + 12.0 + 190.0)) / 2.0 + dx;
         let r = rect(x0, 374.0, 290.0, 40.0);
-        let hot = self.hover == Some(Hit::Startup);
+        let hot = self.ui.hover == Some(Hit::Startup);
         b.SetColor(&hex(if hot { 0x202025 } else { 0x1a1a1e }, a));
         rt.FillRoundedRectangle(&rr(r, 8.0), b);
-        self.text(rt, gfx, b, &f_body, "Start with Windows", rect(r.left + 16.0, r.top, 200.0, 40.0), TEXT, a, LEAD);
+        text(rt, gfx, b, &f_body, "Start with Windows", rect(r.left + 16.0, r.top, 200.0, 40.0), TEXT, a, LEAD);
         self.sw.target = if self.startup { 1.0 } else { 0.0 };
-        draw_switch(rt, b, rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a);
+        switch(rt, b, rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a, 0x222227, ACCENT, 6.0);
         if a > 0.5 {
-            self.hits.push((Hit::Startup, r));
+            self.ui.hits.push((Hit::Startup, r));
         }
         let sr = rect(r.right + 12.0, r.top, 190.0, 40.0);
-        let hot = self.hover == Some(Hit::Settings);
+        let hot = self.ui.hover == Some(Hit::Settings);
         b.SetColor(&hex(if hot { 0x202025 } else { 0x1a1a1e }, a));
         rt.FillRoundedRectangle(&rr(sr, 8.0), b);
-        self.text(rt, gfx, b, &f_body, "Open Settings", rect(sr.left + 16.0, sr.top, 140.0, 40.0), TEXT, a, LEAD);
+        text(rt, gfx, b, &f_body, "Open Settings", rect(sr.left + 16.0, sr.top, 140.0, 40.0), TEXT, a, LEAD);
         if let Some(fi) = self.fonts.as_ref().map(|f| f.tray.clone()) {
-            self.text(rt, gfx, b, &fi, "\u{E76C}", rect(sr.right - 34.0, sr.top, 20.0, 40.0), SUB, a, CENTER);
+            text(rt, gfx, b, &fi, "\u{E76C}", rect(sr.right - 34.0, sr.top, 20.0, 40.0), SUB, a, CENTER);
         }
         if a > 0.5 {
-            self.hits.push((Hit::Settings, sr));
+            self.ui.hits.push((Hit::Settings, sr));
         }
     }
 
@@ -1124,8 +990,8 @@ impl Tour {
         label: &str,
         primary: bool,
     ) {
-        let hov = self.hover == Some(hit);
-        let down = hov && self.pressed == Some(hit);
+        let hov = self.ui.hover == Some(hit);
+        let down = hov && self.ui.pressed == Some(hit);
         let fill = match (primary, hov, down) {
             (true, _, true) => 0xe85c48,
             (true, true, _) => 0xff7c69,
@@ -1138,11 +1004,10 @@ impl Tour {
         rt.FillRoundedRectangle(&rr(r, 6.0), b);
         if !primary {
             b.SetColor(&hex(0x313138, 1.0));
-            let i = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
-            rt.DrawRoundedRectangle(&rr(i, 6.0), b, 1.0, None);
+            rt.DrawRoundedRectangle(&rr(inset(r, 0.5), 6.0), b, 1.0, None);
         }
-        self.text(rt, gfx, b, font, label, r, if primary { 0x1a0d0a } else { TEXT }, 1.0, CENTER);
-        self.hits.push((hit, r));
+        text(rt, gfx, b, font, label, r, if primary { 0x1a0d0a } else { TEXT }, 1.0, CENTER);
+        self.ui.hits.push((hit, r));
     }
 
     // ---------------------------------------------------------------- input
@@ -1153,53 +1018,29 @@ impl Tour {
             self.step = step;
             self.pos.target = step as f32;
             self.last = Instant::now();
-            self.invalidate();
+            self.ui.invalidate();
         }
-    }
-
-    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.hits.iter().rev().find(|(_, r)| contains(r, x, y)).map(|(h, _)| *h)
     }
 
     pub fn on_move(&mut self, x: i32, y: i32) {
-        if !self.tracking {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd,
-                dwHoverTime: 0,
-            };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
-            self.tracking = true;
-        }
-        let h = self.hit(x as f32 / self.k, y as f32 / self.k);
-        if h != self.hover {
-            self.hover = h;
-            self.invalidate();
-        }
+        let (lx, ly) = self.ui.logical(x, y);
+        self.ui.mouse_move(lx, ly);
     }
 
     pub fn on_leave(&mut self) {
-        self.tracking = false;
-        self.hover = None;
-        self.invalidate();
+        self.ui.mouse_leave(true);
     }
 
     pub fn on_down(&mut self, x: i32, y: i32) {
-        self.pressed = self.hit(x as f32 / self.k, y as f32 / self.k);
-        self.invalidate();
+        let (lx, ly) = self.ui.logical(x, y);
+        self.ui.pressed = self.ui.hit(lx, ly);
+        self.ui.invalidate();
     }
 
     pub fn on_up(&mut self, x: i32, y: i32) -> TourAction {
-        let h = self.hit(x as f32 / self.k, y as f32 / self.k);
-        let p = self.pressed.take();
-        self.invalidate();
-        if h.is_none() || h != p {
-            return TourAction::None;
-        }
-        match h.unwrap() {
+        let (lx, ly) = self.ui.logical(x, y);
+        let Some(h) = self.ui.click(lx, ly) else { return TourAction::None };
+        match h {
             Hit::Next if self.step == STEPS - 1 => TourAction::Done,
             Hit::Next => {
                 self.go(self.step + 1);
@@ -1257,32 +1098,4 @@ fn copy_style(from: &Config, to: &mut Config) {
     to.wave_timeline = from.wave_timeline;
     to.album_tint = from.album_tint;
     to.locked = from.locked;
-}
-
-/// An on/off switch, `v` of the way to on.
-unsafe fn draw_switch(rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, sw: D2D_RECT_F, v: f32, a: f32) {
-    let t = clamp01(v);
-    b.SetColor(&hex(mix(0x222227, ACCENT, t), a));
-    rt.FillRoundedRectangle(&rr(sw, 10.0), b);
-    if t < 0.999 {
-        b.SetColor(&hex(0x8a8a94, a * (1.0 - t)));
-        let i = D2D_RECT_F { left: sw.left + 0.5, top: sw.top + 0.5, right: sw.right - 0.5, bottom: sw.bottom - 0.5 };
-        rt.DrawRoundedRectangle(&rr(i, 9.5), b, 1.0, None);
-    }
-    let kx = lerp(sw.left + 10.0, sw.right - 10.0, v);
-    b.SetColor(&hex(mix(0xc8c8d0, 0xffffff, t), a));
-    rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, sw.top + 10.0), radiusX: 6.0, radiusY: 6.0 }, b);
-}
-
-const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
-const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
-const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
-
-fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |s: u32| {
-        let x = ((a >> s) & 255) as f32;
-        let y = ((b >> s) & 255) as f32;
-        (lerp(x, y, t).round() as u32) << s
-    };
-    ch(16) | ch(8) | ch(0)
 }

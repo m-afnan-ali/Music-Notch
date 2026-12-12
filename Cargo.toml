@@ -52,8 +52,9 @@ features = [
 ]
 
 [features]
-# Developer only: records the README animation (see tools/make_gif.py).
-record = []
+# Developer only, never in releases: `--snapshot <dir>` screenshots and the
+# README animation (see tools/make_gif.py).
+dev = []
 
 [build-dependencies]
 embed-resource = "3"

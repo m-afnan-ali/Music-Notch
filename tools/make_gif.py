@@ -1,6 +1,6 @@
 """Records docs/demo.gif, the animation in the README. Needs ffmpeg.
 
-    cargo build --release --features record --target-dir target/record
+    cargo build --release --features dev --target-dir target/record
     python tools/make_gif.py
 """
 

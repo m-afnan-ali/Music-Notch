@@ -236,7 +236,7 @@ fn run_cmd(sub: &Option<Sub>, c: Cmd) {
 fn seek(sub: &Option<Sub>, secs: f64) {
     let Some(sub) = sub else { return };
     let start = sub.s.GetTimelineProperties().and_then(|t| t.StartTime()).map(|t| t.Duration).unwrap_or(0);
-    let ticks = start + (secs.max(0.0) * 1e7) as i64;
+    let ticks = start.saturating_add((secs.max(0.0) * 1e7) as i64);
     let _ = sub.s.TryChangePlaybackPositionAsync(ticks).and_then(|op| op.join());
 }
 
@@ -360,7 +360,7 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
             if let Ok(lu) = tl.LastUpdatedTime() {
                 let ft = unsafe { GetSystemTimePreciseAsFileTime() };
                 let now = ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64;
-                let delta = (now - lu.UniversalTime) as f64 / 1e7;
+                let delta = now.saturating_sub(lu.UniversalTime) as f64 / 1e7;
                 if lu.UniversalTime > 0 && (0.0..86_400.0).contains(&delta) {
                     pos += delta;
                 }

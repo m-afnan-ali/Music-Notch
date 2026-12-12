@@ -162,8 +162,6 @@ impl Layouts {
 pub enum Hud {
     /// Volume level (0..1) after scrolling.
     Volume(f32),
-    /// Play state after a click: true = now playing.
-    Play(bool),
     /// Mute state after clicking the visualizer: true = now muted.
     Mute(bool),
 }
@@ -511,9 +509,9 @@ impl Notch {
         self.kick();
     }
 
-    /// Jump every animation to its end state (used for screenshots).
-    pub fn settle(&mut self) {
-        for s in [
+    /// Every animated value.
+    fn springs(&mut self) -> [&mut Spring; 12] {
+        [
             &mut self.w,
             &mut self.h,
             &mut self.expand,
@@ -526,7 +524,13 @@ impl Notch {
             &mut self.cover_fade,
             &mut self.hud,
             &mut self.drawer,
-        ] {
+        ]
+    }
+
+    /// Jump every animation to its end state (used for screenshots).
+    #[cfg(feature = "dev")]
+    pub fn settle(&mut self) {
+        for s in self.springs() {
             s.snap();
         }
         self.palette = self.palette_target;
@@ -686,20 +690,7 @@ impl Notch {
         }
 
         let mut fast = self.hover_pending.is_some();
-        for s in [
-            &mut self.w,
-            &mut self.h,
-            &mut self.expand,
-            &mut self.presence,
-            &mut self.vis,
-            &mut self.change,
-            &mut self.play,
-            &mut self.viz,
-            &mut self.swipe,
-            &mut self.cover_fade,
-            &mut self.hud,
-            &mut self.drawer,
-        ] {
+        for s in self.springs() {
             fast |= s.step(dt);
         }
 
@@ -1624,16 +1615,6 @@ impl Notch {
                     rt.DrawTextLayout(v2(x + 26.0, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
-            Hud::Play(playing) => {
-                // Same icon the expanded controls use, with a word next to it.
-                let icon = rect(area.left, cy - 11.0, 22.0, 22.0);
-                b.SetColor(&hex(0xffffff, alpha));
-                self.draw_icon_for(rt, gfx, b, Cmd::Toggle, icon, playing);
-                let word = if playing { "Playing" } else { "Paused" };
-                if let Some(l) = gfx.layout(word, &f.col_b, 200.0, 30.0) {
-                    rt.DrawTextLayout(v2(icon.right + 8.0, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
-            }
         }
     }
 
@@ -1646,6 +1627,7 @@ impl Notch {
         self.kick();
     }
 
+    #[cfg(feature = "dev")]
     pub fn clear_hud(&mut self) {
         self.hud.reset(0.0, 0.0);
         self.hud_until = None;
@@ -2242,6 +2224,7 @@ impl Notch {
     }
 
     /// The first demo song, frozen mid-play for screenshots.
+    #[cfg(feature = "dev")]
     pub fn demo(&mut self, gfx: &Gfx, cfg: &Config) {
         self.track.active = false;
         self.play_demo(gfx, cfg, 0);
@@ -2272,7 +2255,7 @@ impl Notch {
     }
 
     /// Screen to window coordinates, for scripted input.
-    #[cfg(feature = "record")]
+    #[cfg(feature = "dev")]
     pub fn to_client(&self, sx: i32, sy: i32) -> (i32, i32) {
         (sx - self.pos.0 - self.shown.0, sy - self.pos.1 - self.shown.1)
     }
@@ -2283,6 +2266,7 @@ impl Notch {
     }
 
     /// Draws the current frame into another target, in that target's pixels.
+    #[cfg(feature = "dev")]
     pub fn blit(&self, rt: &ID2D1RenderTarget) {
         let (x0, y0, x1, y1) = self.shown;
         if self.bits.is_null() || x1 <= x0 || y1 <= y0 {
@@ -2308,6 +2292,7 @@ impl Notch {
 
     /// Runs a few equalizer-only frames through the partial redraw path
     /// (screenshot mode uses this so the optimization is exercised too).
+    #[cfg(feature = "dev")]
     pub fn eq_frames(&mut self, gfx: &Gfx, cfg: &Config, n: usize) {
         for f in 0..n {
             for i in 0..4 {
@@ -2320,6 +2305,7 @@ impl Notch {
         }
     }
 
+    #[cfg(feature = "dev")]
     /// Saves the current frame as a PNG (developer screenshot mode).
     pub fn save_png(&self, gfx: &Gfx, path: &str) {
         let (w, h) = self.size;

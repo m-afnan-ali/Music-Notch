@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+- Cover art is only read by Windows' own decoders for common image formats (JPEG, PNG, GIF, BMP, WebP), never by image codecs other software installed.
+- Screenshot and recording tools for developers are no longer part of the app.
+
+### Changed
+- Smaller app, and saving settings can no longer leave a half-written file.
+
 ### Fixed
 - Updating silently (for example with winget) now reopens the notch if it was running.
 
