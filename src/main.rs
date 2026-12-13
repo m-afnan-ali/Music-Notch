@@ -391,14 +391,19 @@ fn apply(a: &mut App, act: Action) {
             a.cfg.save();
         }
         Action::Timeline(i) => {
-            a.cfg.wave_timeline = i == 0;
+            a.cfg.timeline = i.clamp(0, 2);
             a.cfg.save();
+        }
+        Action::Accent(i) => {
+            a.cfg.accent_cover = i == 1;
+            a.cfg.save();
+            a.notch.retint(&a.cfg);
         }
         Action::Toggle(i) => {
             match i {
                 0 => a.cfg.expand_on_hover ^= true,
                 1 => a.cfg.hide_when_idle ^= true,
-                2 => a.cfg.album_tint ^= true,
+                2 => a.cfg.glow ^= true,
                 3 => a.cfg.animate_bars ^= true,
                 4 => a.cfg.locked ^= true,
                 5 => a.cfg.scroll_volume ^= true,
@@ -661,6 +666,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
+                        a.notch.restack_glow();
                     }
                 }
                 #[cfg(feature = "dev")]

@@ -26,21 +26,21 @@ use crate::{
 
 pub const CLASS: PCWSTR = w!("MusicNotchSettings");
 pub const W: f32 = 780.0;
-pub const H: f32 = 560.0;
+pub const H: f32 = 600.0;
 const T_ANIM: usize = 1;
 
 const SIDE_W: f32 = 212.0;
 const CX: f32 = SIDE_W + 32.0;
 const CW: f32 = W - CX - 32.0;
 
-const BG: u32 = 0x111113;
-const SIDE: u32 = 0x18181b;
-const CARD: u32 = 0x1a1a1e;
-const CARD_HOT: u32 = 0x202025;
-const LINE: u32 = 0x26262c;
-const TEXT: u32 = 0xededf0;
-const SUB: u32 = 0x8f8f99;
-const ACCENT: u32 = 0xff6a55;
+const BG: u32 = 0x12100e;
+const SIDE: u32 = 0x181512;
+const CARD: u32 = 0x1c1916;
+const CARD_HOT: u32 = 0x23201c;
+const LINE: u32 = 0x2c2823;
+const TEXT: u32 = 0xefe7da;
+const SUB: u32 = 0xa89c8b;
+const ACCENT: u32 = 0xff5a36;
 const DANGER: u32 = 0xff7a72;
 const AUTHOR_CREDIT: &str = "by USRNME";
 pub const AUTHOR_URL: &str = "https://github.com/m-afnan-ali/Music-Notch";
@@ -59,6 +59,7 @@ pub enum Hit {
     Seg(i32),
     View(i32),
     Timeline(i32),
+    Accent(i32),
     Slider(Sl),
     Toggle(usize),
     Snap,
@@ -75,6 +76,7 @@ pub enum Action {
     Anchor(i32),
     View(i32),
     Timeline(i32),
+    Accent(i32),
     Toggle(usize),
     Snap,
     Monitor(i32),
@@ -87,7 +89,7 @@ pub enum Action {
 const TOGGLES: [(&str, &str); 9] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
-    ("Album colors", "Tint the equalizer and progress bar from the artwork"),
+    ("Glow under the notch", "A faint light in the accent color while music plays"),
     ("Animated equalizer", "Turn off to use the least CPU"),
     ("Lock position", "Prevents dragging the notch by accident"),
     ("Scroll for volume", "Scroll over the notch to change the player's volume"),
@@ -134,6 +136,7 @@ pub struct SettingsWin {
     seg: Spring,
     seg_view: Spring,
     seg_tl: Spring,
+    seg_acc: Spring,
     tog: [Spring; 9],
     timer: bool,
     last: Instant,
@@ -145,7 +148,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
     match i {
         0 => cfg.expand_on_hover,
         1 => cfg.hide_when_idle,
-        2 => cfg.album_tint,
+        2 => cfg.glow,
         3 => cfg.animate_bars,
         4 => cfg.locked,
         5 => cfg.scroll_volume,
@@ -173,7 +176,8 @@ impl SettingsWin {
             nav: Spring::new(0.0, 320.0),
             seg: Spring::new(cfg.anchor as f32, 260.0),
             seg_view: Spring::new(cfg.idle_view as f32, 260.0),
-            seg_tl: Spring::new(if cfg.wave_timeline { 0.0 } else { 1.0 }, 260.0),
+            seg_tl: Spring::new(cfg.timeline as f32, 260.0),
+            seg_acc: Spring::new(if cfg.accent_cover { 1.0 } else { 0.0 }, 260.0),
             tog,
             timer: false,
             last: Instant::now(),
@@ -185,7 +189,7 @@ impl SettingsWin {
     pub fn open(cfg: &Config, hinst: HINSTANCE) -> Option<Self> {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         // Caption: the sidebar color, as 0xBBGGRR.
-        let ui = Panel::create(cfg, hinst, CLASS, w!("Music Notch Settings"), style, 0x1b1818, W, H)?;
+        let ui = Panel::create(cfg, hinst, CLASS, w!("Music Notch Settings"), style, 0x121518, W, H)?;
         let s = Self::blank(ui, cfg);
         s.ui.show();
         Some(s)
@@ -220,8 +224,8 @@ impl SettingsWin {
         if self.fonts.is_none() {
             let f = || -> Result<Fonts> {
                 Ok(Fonts {
-                    title: gfx.format(26.0, true, false)?,
-                    brand: gfx.format(14.5, true, false)?,
+                    title: gfx.title_format(28.0, true, false)?,
+                    brand: gfx.title_format(15.5, true, false)?,
                     head: gfx.format(13.0, true, false)?,
                     body: gfx.format(14.0, false, true)?,
                     small: gfx.format(12.0, false, true)?,
@@ -262,6 +266,7 @@ impl SettingsWin {
             || !self.seg.settled()
             || !self.seg_view.settled()
             || !self.seg_tl.settled()
+            || !self.seg_acc.settled()
             || self.tog.iter().any(|t| !t.settled())
     }
 
@@ -273,6 +278,7 @@ impl SettingsWin {
         self.seg.step(dt);
         self.seg_view.step(dt);
         self.seg_tl.step(dt);
+        self.seg_acc.step(dt);
         for t in &mut self.tog {
             t.step(dt);
         }
@@ -383,7 +389,7 @@ impl SettingsWin {
             text(rt, gfx, b, &small, label, rect(sw.left - 52.0, cy - 10.0, 42.0, 20.0), SUB, 1.0, TRAIL);
         }
         let hot = self.ui.hover == Some(Hit::Toggle(i));
-        let track = if hot { 0x2a2a30 } else { 0x222227 };
+        let track = if hot { 0x2e2a25 } else { 0x26221e };
         let knob = if hot { 6.0 } else { 5.5 } + t * 0.5;
         switch(rt, b, sw, self.tog[i].value, 1.0, track, ACCENT, knob);
         self.ui.hits.push((Hit::Toggle(i), row));
@@ -403,16 +409,16 @@ impl SettingsWin {
         let down = hov && self.ui.pressed == Some(hit);
         b.SetColor(&hex(
             if down {
-                0x2e2e35
+                0x332e28
             } else if hov {
-                0x2a2a30
+                0x2e2a25
             } else {
-                0x242429
+                0x28241f
             },
             1.0,
         ));
         rt.FillRoundedRectangle(&rr(r, 6.0), b);
-        b.SetColor(&hex(0x313138, 1.0));
+        b.SetColor(&hex(0x35302a, 1.0));
         rt.DrawRoundedRectangle(&rr(inset(r, 0.5), 6.0), b, 1.0, None);
         if let Some(f) = self.font(|f| &f.body) {
             text(rt, gfx, b, &f, label, r, color, 1.0, CENTER);
@@ -433,7 +439,7 @@ impl SettingsWin {
     ) {
         let Some(font) = self.font(|f| &f.small) else { return };
         let (w, h) = (seg.right - seg.left, seg.bottom - seg.top);
-        b.SetColor(&hex(0x141417, 1.0));
+        b.SetColor(&hex(0x15120f, 1.0));
         rt.FillRoundedRectangle(&rr(seg, 7.0), b);
         b.SetColor(&hex(LINE, 1.0));
         let inset =
@@ -442,13 +448,13 @@ impl SettingsWin {
         let n = options.len() as f32;
         let sw = (w - 6.0) / n;
         let sel = rect(seg.left + 3.0 + value * sw, seg.top + 3.0, sw, h - 6.0);
-        b.SetColor(&hex(0x313138, 1.0));
+        b.SetColor(&hex(0x35302a, 1.0));
         rt.FillRoundedRectangle(&rr(sel, 5.0), b);
         for (i, name) in options.iter().enumerate() {
             let r = rect(seg.left + 3.0 + i as f32 * sw, seg.top, sw, h);
             let on = (1.0 - (value - i as f32).abs()).clamp(0.0, 1.0);
             let hot = self.ui.hover == Some(hit(i as i32));
-            let c = mix(if hot { 0xc4c4cc } else { SUB }, TEXT, on);
+            let c = mix(if hot { 0xd4cab8 } else { SUB }, TEXT, on);
             text(rt, gfx, b, &font, name, r, c, 1.0, CENTER);
             self.ui.hits.push((hit(i as i32), r));
         }
@@ -480,15 +486,15 @@ impl SettingsWin {
         };
         let frac = if hi > lo { (v - lo) as f32 / (hi - lo) as f32 } else { 0.0 }.clamp(0.0, 1.0);
         let kx = lerp(tr.left, tr.right, frac);
-        b.SetColor(&hex(0x34343b, 1.0));
+        b.SetColor(&hex(0x38322b, 1.0));
         rt.FillRoundedRectangle(&rr(tr, 2.0), b);
         b.SetColor(&hex(ACCENT, 1.0));
         rt.FillRoundedRectangle(&rr(D2D_RECT_F { right: kx, ..tr }, 2.0), b);
         let big = self.ui.hover == Some(Hit::Slider(sl)) || self.active == Some(sl);
         // Windows-style thumb: a ring with an accent center
-        b.SetColor(&hex(0x2a2a30, 1.0));
+        b.SetColor(&hex(0x2e2a25, 1.0));
         rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: 10.0, radiusY: 10.0 }, b);
-        b.SetColor(&hex(0x3a3a42, 1.0));
+        b.SetColor(&hex(0x433c34, 1.0));
         rt.DrawEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: 9.5, radiusY: 9.5 }, b, 1.0, None);
         let kr = if big { 6.5 } else { 5.0 };
         b.SetColor(&hex(ACCENT, 1.0));
@@ -518,17 +524,17 @@ impl SettingsWin {
         let nav_y = |i: f32| 78.0 + i * 40.0;
         self.nav.target = self.page as f32;
         let sel_y = nav_y(self.nav.value);
-        b.SetColor(&hex(0x24242a, 1.0));
+        b.SetColor(&hex(0x28241f, 1.0));
         rt.FillRoundedRectangle(&rr(rect(12.0, sel_y, SIDE_W - 24.0, 36.0), 6.0), b);
         for (i, (name, glyph)) in PAGES.iter().enumerate() {
             let r = rect(12.0, nav_y(i as f32), SIDE_W - 24.0, 36.0);
             let hot = self.ui.hover == Some(Hit::Nav(i));
             if hot && i != self.page {
-                b.SetColor(&hex(0x1f1f24, 1.0));
+                b.SetColor(&hex(0x211d19, 1.0));
                 rt.FillRoundedRectangle(&rr(r, 6.0), b);
             }
             let on = i == self.page;
-            let c = if on || hot { TEXT } else { 0xb4b4bd };
+            let c = if on || hot { TEXT } else { 0xc4baa9 };
             text(
                 rt,
                 gfx,
@@ -589,7 +595,7 @@ impl SettingsWin {
         y: f32,
     ) {
         let y = self.heading(rt, gfx, b, "Notch", y);
-        let rows = self.card(rt, b, y, &[52.0, 52.0, 52.0, 52.0]);
+        let rows = self.card(rt, b, y, &[52.0, 52.0, 52.0, 52.0, 52.0]);
         self.row_label(rt, gfx, b, rows[0], "Size", "", 160.0);
         self.slider(rt, gfx, b, cfg, Sl::Scale, rows[0]);
         self.row_label(rt, gfx, b, rows[1], "Opacity", "", 160.0);
@@ -597,15 +603,19 @@ impl SettingsWin {
         self.row_label(rt, gfx, b, rows[2], "When collapsed, show", "", 220.0);
         self.seg_view.target = cfg.idle_view as f32;
         let v = self.seg_view.value;
-        let seg = |row: D2D_RECT_F| rect(row.right - 18.0 - 236.0, row.top + 10.0, 236.0, 32.0);
+        let seg = |row: D2D_RECT_F| rect(row.right - 18.0 - 300.0, row.top + 10.0, 300.0, 32.0);
         self.segmented(rt, gfx, b, seg(rows[2]), &["Song name", "Visualizer"], v, Hit::View);
         self.row_label(rt, gfx, b, rows[3], "Timeline style", "", 220.0);
-        self.seg_tl.target = if cfg.wave_timeline { 0.0 } else { 1.0 };
+        self.seg_tl.target = cfg.timeline as f32;
         let v = self.seg_tl.value;
-        self.segmented(rt, gfx, b, seg(rows[3]), &["Waveform", "Classic"], v, Hit::Timeline);
+        self.segmented(rt, gfx, b, seg(rows[3]), &["Writing", "OG waveform", "Plain bar"], v, Hit::Timeline);
+        self.row_label(rt, gfx, b, rows[4], "Accent color", "", 220.0);
+        self.seg_acc.target = if cfg.accent_cover { 1.0 } else { 0.0 };
+        let v = self.seg_acc.value;
+        self.segmented(rt, gfx, b, seg(rows[4]), &["Orange", "From cover"], v, Hit::Accent);
 
-        let y = self.heading(rt, gfx, b, "Color and motion", rows[3].bottom + 24.0);
-        let rows = self.card(rt, b, y, &[64.0, 64.0]);
+        let y = self.heading(rt, gfx, b, "Light and motion", rows[4].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[60.0, 60.0]);
         self.switch_row(rt, gfx, b, cfg, 2, rows[0]);
         self.switch_row(rt, gfx, b, cfg, 3, rows[1]);
     }
@@ -841,6 +851,7 @@ impl SettingsWin {
             Hit::Seg(i) => Action::Anchor(i),
             Hit::View(i) => Action::View(i),
             Hit::Timeline(i) => Action::Timeline(i),
+            Hit::Accent(i) => Action::Accent(i),
             Hit::Toggle(i) => Action::Toggle(i),
             Hit::Snap => Action::Snap,
             Hit::MonPrev => Action::Monitor(-1),

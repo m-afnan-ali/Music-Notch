@@ -24,7 +24,18 @@ pub struct Gfx {
     pub dw: IDWriteFactory,
     pub wic: IWICImagingFactory,
     family: HSTRING,
+    /// The bundled fonts (song titles and times), when Windows could load them.
+    brand: Option<IDWriteFontCollection1>,
 }
+
+/// Bundled fonts: Bricolage Grotesque for song names, JetBrains Mono for times.
+/// Static Latin-only cuts made by `tools/make_fonts.py`; other scripts fall
+/// back to Windows' own fonts.
+const BRAND_FONTS: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/BricolageGrotesque-Bold.ttf"),
+    include_bytes!("../assets/fonts/BricolageGrotesque-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+];
 
 impl Gfx {
     pub fn new() -> Result<Self> {
@@ -33,7 +44,8 @@ impl Gfx {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let family = pick_family(&dw);
-            Ok(Self { d2d, dw, wic, family })
+            let brand = load_brand(&dw);
+            Ok(Self { d2d, dw, wic, family, brand })
         }
     }
 
@@ -86,11 +98,42 @@ impl Gfx {
     }
 
     pub fn format(&self, size: f32, bold: bool, trim: bool) -> Result<IDWriteTextFormat> {
+        let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        self.make_format(&self.family.clone(), None, weight, size, trim)
+    }
+
+    /// Song names: Bricolage Grotesque (bold or regular).
+    pub fn title_format(&self, size: f32, bold: bool, trim: bool) -> Result<IDWriteTextFormat> {
+        let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        match &self.brand {
+            Some(c) => self.make_format(&HSTRING::from("Bricolage Grotesque"), Some(c), weight, size, trim),
+            None => self.format(size, bold, trim),
+        }
+    }
+
+    /// Times: JetBrains Mono.
+    pub fn mono_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+        match &self.brand {
+            Some(c) => {
+                self.make_format(&HSTRING::from("JetBrains Mono"), Some(c), DWRITE_FONT_WEIGHT_NORMAL, size, false)
+            }
+            None => self.format(size, false, false),
+        }
+    }
+
+    fn make_format(
+        &self,
+        family: &HSTRING,
+        coll: Option<&IDWriteFontCollection1>,
+        weight: DWRITE_FONT_WEIGHT,
+        size: f32,
+        trim: bool,
+    ) -> Result<IDWriteTextFormat> {
         unsafe {
-            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let coll: Option<IDWriteFontCollection> = coll.and_then(|c| c.cast().ok());
             let f = self.dw.CreateTextFormat(
-                &self.family,
-                None,
+                family,
+                coll.as_ref(),
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -212,6 +255,23 @@ fn image_format(b: &[u8]) -> Option<GUID> {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => GUID_ContainerFormatWebp,
         _ => return None,
     })
+}
+
+/// Loads the bundled fonts into a private collection (nothing is installed).
+fn load_brand(dw: &IDWriteFactory) -> Option<IDWriteFontCollection1> {
+    unsafe {
+        let f5: IDWriteFactory5 = dw.cast().ok()?;
+        let loader = f5.CreateInMemoryFontFileLoader().ok()?;
+        f5.RegisterFontFileLoader(&loader).ok()?;
+        let builder = f5.CreateFontSetBuilder().ok()?;
+        for data in BRAND_FONTS {
+            let file =
+                loader.CreateInMemoryFontFileReference(&f5, data.as_ptr() as *const _, data.len() as u32, None).ok()?;
+            builder.AddFontFile(&file).ok()?;
+        }
+        let set = builder.CreateFontSet().ok()?;
+        f5.CreateFontCollectionFromFontSet(&set).ok()
+    }
 }
 
 /// The first installed font family from `names`.

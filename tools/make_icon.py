@@ -1,8 +1,8 @@
 """Generates assets/icon.ico (multi-size) and assets/icon.png.
 
-A flat tomato tile: the notch hangs from the top edge and reaches a tonearm
-down onto a record rising out of the bottom, as if the notch is playing it.
-Small sizes drop the grooves and sheen and thicken the arm so they stay crisp.
+Side A: an orange tile with a black record rising from the bottom. The notch
+cuts into the top edge, and the record's paper label holds a few lines of
+the waveform. Small sizes drop the grooves and the waveform so they stay crisp.
 
 Requires: pip install pillow
 """
@@ -13,62 +13,52 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 SS = 8  # supersampling factor
-TOMATO = (226, 86, 58, 255)
-INK = (22, 21, 20, 255)
-CREAM = (241, 236, 226, 255)
-GROOVE = (58, 56, 54, 255)
-SHEEN = (96, 92, 88, 255)
+ORANGE = (255, 90, 54, 255)
+INK = (20, 18, 16, 255)
+PAPER = (239, 231, 218, 255)
+GROOVE = (46, 40, 34, 255)
 
 
 def render(n):
     small = n <= 24
     S = n * SS
+    u = S / 168.0  # the design is drawn on a 168 grid
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     tile = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(tile).rounded_rectangle((0, 0, S - 1, S - 1), S * 0.22, fill=255)
-    img.paste(TOMATO, (0, 0), tile)
-    clear = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(tile).rounded_rectangle((0, 0, S - 1, S - 1), 38 * u, fill=255)
+    art = Image.new("RGBA", (S, S), ORANGE)
+    d = ImageDraw.Draw(art)
 
-    # --- the record, rising out of the bottom edge
-    rec = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(rec)
-    cx, cy, R = S / 2, S * 1.02, S * 0.58
+    # --- the record
+    cx, cy = 84 * u, (118 if small else 114) * u
+    R = (72 if small else 70) * u
     d.ellipse((cx - R, cy - R, cx + R, cy + R), fill=INK)
     if not small:
-        for k in (0.84, 0.68):
-            rr = R * k
-            d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=GROOVE, width=max(1, int(S * 0.009)))
-        rr = R * 0.92
-        d.arc((cx - rr, cy - rr, cx + rr, cy + rr), 205, 245, fill=SHEEN, width=int(S * 0.02))
-    lr = R * 0.34
-    d.ellipse((cx - lr, cy - lr, cx + lr, cy + lr), fill=CREAM)
-    h = R * 0.05
-    d.ellipse((cx - h, cy - h, cx + h, cy + h), fill=INK)
-    img.alpha_composite(Image.composite(rec, clear, tile))
+        for rr in (58 * u, 47 * u):
+            d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=GROOVE, width=max(1, round(1.5 * u)))
+    lr = (32 if n <= 48 else 28) * u
+    d.ellipse((cx - lr, cy - lr, cx + lr, cy + lr), fill=PAPER)
 
-    # --- the notch, hanging from the top edge with curved shoulders
-    nw, nh, ear = S * 0.56, S * 0.26, (0 if small else S * 0.06)
-    x0, x1 = (S - nw) / 2, (S + nw) / 2
-    m = Image.new("L", (S, S), 0)
-    d = ImageDraw.Draw(m)
-    d.rounded_rectangle((x0, -nh, x1, nh), nh * 0.7, fill=255)
-    if ear:
-        d.rectangle((x0 - ear, 0, x0, ear), fill=255)
-        d.rectangle((x1, 0, x1 + ear, ear), fill=255)
-        d.ellipse((x0 - 2 * ear, 0, x0, 2 * ear), fill=0)
-        d.ellipse((x1, 0, x1 + 2 * ear, 2 * ear), fill=0)
-    m.paste(0, (0, 0), Image.eval(tile, lambda v: 255 - v))
-    img.paste(INK, (0, 0), m)
+    # --- the waveform on the label
+    if not small:
+        if n <= 48:
+            bars = [(-10.5, 20), (0, 40), (10.5, 20)]
+            bw = 7 * u
+        else:
+            bars = [(-13, 12), (-6, 26), (1, 36), (8, 20), (15, 10)]
+            bw = 4 * u
+        for dx, h in bars:
+            x = cx + dx * u - bw / 2
+            d.rounded_rectangle((x, cy - h * u / 2, x + bw, cy + h * u / 2), bw / 2, fill=ORANGE)
 
-    # --- the tonearm, reaching out of the notch onto the record
-    d = ImageDraw.Draw(img)
-    w = max(2, int(S * (0.05 if small else 0.035)))
-    p0, p1, p2 = (S * 0.62, nh * 0.7), (S * 0.66, S * 0.42), (S * 0.58, S * 0.58)
-    d.line([p0, p1, p2], fill=CREAM, width=w, joint="curve")
-    d.ellipse((p0[0] - w, p0[1] - w, p0[0] + w, p0[1] + w), fill=CREAM)
-    hx, hy = p2
-    d.rounded_rectangle((hx - S * 0.05, hy - S * 0.015, hx + S * 0.02, hy + S * 0.05), S * 0.015, fill=CREAM)
+    # --- the notch cutting into the top edge
+    if not small:
+        x0, x1, nh = (40 if n > 48 else 36) * u, (128 if n > 48 else 132) * u, (34 if n > 48 else 38) * u
+        r = 24 * u
+        d.rounded_rectangle((x0, -r, x1, nh), r, fill=INK)
 
+    art.putalpha(tile)
+    img.alpha_composite(art)
     out = img.resize((n, n), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, "PNG", optimize=True)

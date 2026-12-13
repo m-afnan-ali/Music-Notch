@@ -48,12 +48,12 @@ const S_SWIPE: usize = 5;
 const S_STYLE: usize = 6;
 const S_FINISH: usize = 7;
 
-const BG: u32 = 0x111113;
+const BG: u32 = 0x12100e;
 const STAGE: u32 = 0x1e252c;
-const LINE: u32 = 0x26262c;
-const TEXT: u32 = 0xededf0;
-const SUB: u32 = 0x9a9aa4;
-const ACCENT: u32 = 0xff6a55;
+const LINE: u32 = 0x2c2823;
+const TEXT: u32 = 0xefe7da;
+const SUB: u32 = 0xa89c8b;
+const ACCENT: u32 = 0xff5a36;
 
 /// Title, text, and the text once everything in the step was done.
 const COPY: [(&str, &str, &str); STEPS] = [
@@ -104,8 +104,8 @@ const DO: [[&str; TASKS]; STEPS] = [
 const STYLES: [(&str, [&str; 2]); 4] = [
     ("On hover", ["Full player", "Slim bar"]),
     ("Closed", ["Song name", "Visualizer"]),
-    ("Timeline", ["Waveform", "Classic"]),
-    ("Colors", ["From album", "Standard"]),
+    ("Timeline", ["Writing", "OG waveform"]),
+    ("Accent", ["Orange", "From cover"]),
 ];
 
 /// Dragging the real notch changes songs.
@@ -117,8 +117,8 @@ fn style_of(cfg: &Config, i: usize) -> usize {
     match i {
         0 => !cfg.expand_on_hover as usize,
         1 => cfg.idle_view as usize,
-        2 => !cfg.wave_timeline as usize,
-        _ => !cfg.album_tint as usize,
+        2 => (cfg.timeline == 1) as usize,
+        _ => cfg.accent_cover as usize,
     }
 }
 
@@ -282,7 +282,7 @@ impl Tour {
 
     pub fn open(cfg: &Config, hinst: HINSTANCE) -> Option<Self> {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let ui = Panel::create(cfg, hinst, CLASS, w!("Welcome to Music Notch"), style, 0x131111, W, H)?;
+        let ui = Panel::create(cfg, hinst, CLASS, w!("Welcome to Music Notch"), style, 0x13110f, W, H)?;
         let mut t = Self::blank(ui);
         // Owned by the tour: always right above it, and closed with it.
         t.practice = unsafe {
@@ -673,7 +673,7 @@ impl Tour {
                 let task = gfx.format(13.0, true, false)?;
                 unsafe { task.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
                 Ok(Fonts {
-                    title: gfx.format(24.0, true, false)?,
+                    title: gfx.title_format(26.0, true, false)?,
                     body,
                     small: gfx.format(12.5, false, true)?,
                     button: gfx.format(14.0, true, false)?,
@@ -758,9 +758,9 @@ impl Tour {
         for i in 0..STEPS {
             let on = clamp01(1.0 - (i as f32 - self.pos.value).abs());
             let w = lerp(8.0, 22.0, ease(on));
-            b.SetColor(&hex(if on > 0.5 { ACCENT } else { 0x4a4a52 }, lerp(0.9, 1.0, on)));
+            b.SetColor(&hex(if on > 0.5 { ACCENT } else { 0x544b41 }, lerp(0.9, 1.0, on)));
             if on > 0.01 && on < 0.99 {
-                b.SetColor(&hex(mix(0x4a4a52, ACCENT, on), 1.0));
+                b.SetColor(&hex(mix(0x544b41, ACCENT, on), 1.0));
             }
             let r = rect(x, cy - 4.0, w, 8.0);
             rt.FillRoundedRectangle(&rr(r, 4.0), b);
@@ -820,12 +820,12 @@ impl Tour {
                 let ty = tb.top + 20.0;
                 let mut x = tb.right - 18.0;
                 if let Some(fs) = self.fonts.as_ref().map(|f| f.small.clone()) {
-                    text(rt, gfx, b, &fs, "10:24", rect(x - 44.0 + dx, ty - 10.0, 44.0, 20.0), 0xc8c8d0, a, TRAIL);
+                    text(rt, gfx, b, &fs, "10:24", rect(x - 44.0 + dx, ty - 10.0, 44.0, 20.0), 0xd4cab8, a, TRAIL);
                 }
                 x -= 46.0;
                 for g in ["\u{E767}", "\u{E701}"] {
                     x -= 30.0;
-                    text(rt, gfx, b, f_tray, g, rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xc8c8d0, a, CENTER);
+                    text(rt, gfx, b, f_tray, g, rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xd4cab8, a, CENTER);
                 }
                 x -= 36.0;
                 b.SetColor(&hex(0x2a3138, a));
@@ -842,7 +842,7 @@ impl Tour {
                     );
                 }
                 x -= 34.0;
-                text(rt, gfx, b, f_tray, "\u{E70E}", rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xc8c8d0, a, CENTER);
+                text(rt, gfx, b, f_tray, "\u{E70E}", rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xd4cab8, a, CENTER);
                 // a label pointing at it
                 let lw = 118.0;
                 let lr = rect(x + 34.0 - lw / 2.0 + dx, tb.top - 44.0, lw, 30.0);
@@ -889,11 +889,11 @@ impl Tour {
             let r = rect(32.0 + dx + i as f32 * (w + gap), 364.0, w, h);
             let t = self.checks[step][i].value;
             let now = current == Some(i);
-            b.SetColor(&hex(if now { 0x222227 } else { 0x1a1a1e }, a));
+            b.SetColor(&hex(if now { 0x26221e } else { 0x1c1916 }, a));
             rt.FillRoundedRectangle(&rr(r, 8.0), b);
             let c = v2(r.left + 26.0, r.top + h / 2.0);
             if t < 0.99 {
-                b.SetColor(&hex(if now { ACCENT } else { 0x5a5a64 }, a * clamp01(1.0 - t)));
+                b.SetColor(&hex(if now { ACCENT } else { 0x655a4e }, a * clamp01(1.0 - t)));
                 rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 10.5, radiusY: 10.5 }, b, 1.5, None);
             }
             if t > 0.01 {
@@ -914,11 +914,11 @@ impl Tour {
         let Some(f_task) = self.fonts.as_ref().map(|f| f.task.clone()) else { return };
         let (w, h) = ((W - 64.0 - 24.0) / 3.0, 64.0);
         let r = rect(W - 32.0 - w + dx, 364.0, w, h);
-        b.SetColor(&hex(if self.ui.hover == Some(Hit::Swipe) { 0x222227 } else { 0x1a1a1e }, a));
+        b.SetColor(&hex(if self.ui.hover == Some(Hit::Swipe) { 0x26221e } else { 0x1c1916 }, a));
         rt.FillRoundedRectangle(&rr(r, 8.0), b);
         let label = "Use this on my notch";
         text(rt, gfx, b, &f_task, label, rect(r.left + 16.0, r.top, w - 84.0, h), TEXT, a, LEAD);
-        switch(rt, b, rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a, 0x222227, ACCENT, 6.0);
+        switch(rt, b, rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a, 0x26221e, ACCENT, 6.0);
         if a > 0.5 {
             self.ui.hits.push((Hit::Swipe, r));
         }
@@ -930,15 +930,15 @@ impl Tour {
         for (i, (name, options)) in STYLES.iter().enumerate() {
             let x = 32.0 + dx + (i % 2) as f32 * (cw + 12.0);
             let y = 354.0 + (i / 2) as f32 * (ch + gap);
-            b.SetColor(&hex(0x1a1a1e, a));
+            b.SetColor(&hex(0x1c1916, a));
             rt.FillRoundedRectangle(&rr(rect(x, y, cw, ch), 8.0), b);
             text(rt, gfx, b, &f_label, name, rect(x + 14.0, y, 70.0, ch), TEXT, a, LEAD);
             let ow = 94.0;
             let x0 = x + cw - 6.0 - ow * 2.0;
             let t = self.styles[i].value;
-            b.SetColor(&hex(0x111113, a));
+            b.SetColor(&hex(0x12100e, a));
             rt.FillRoundedRectangle(&rr(rect(x0, y + 6.0, ow * 2.0, ch - 12.0), 6.0), b);
-            b.SetColor(&hex(0x3a3a42, a));
+            b.SetColor(&hex(0x433c34, a));
             rt.FillRoundedRectangle(&rr(rect(x0 + 2.0 + (ow * t), y + 8.0, ow - 4.0, ch - 16.0), 5.0), b);
             for (o, label) in options.iter().enumerate() {
                 let r = rect(x0 + o as f32 * ow, y + 6.0, ow, ch - 12.0);
@@ -958,17 +958,17 @@ impl Tour {
         let x0 = (W - (290.0 + 12.0 + 190.0)) / 2.0 + dx;
         let r = rect(x0, 374.0, 290.0, 40.0);
         let hot = self.ui.hover == Some(Hit::Startup);
-        b.SetColor(&hex(if hot { 0x202025 } else { 0x1a1a1e }, a));
+        b.SetColor(&hex(if hot { 0x23201c } else { 0x1c1916 }, a));
         rt.FillRoundedRectangle(&rr(r, 8.0), b);
         text(rt, gfx, b, &f_body, "Start with Windows", rect(r.left + 16.0, r.top, 200.0, 40.0), TEXT, a, LEAD);
         self.sw.target = if self.startup { 1.0 } else { 0.0 };
-        switch(rt, b, rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a, 0x222227, ACCENT, 6.0);
+        switch(rt, b, rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a, 0x26221e, ACCENT, 6.0);
         if a > 0.5 {
             self.ui.hits.push((Hit::Startup, r));
         }
         let sr = rect(r.right + 12.0, r.top, 190.0, 40.0);
         let hot = self.ui.hover == Some(Hit::Settings);
-        b.SetColor(&hex(if hot { 0x202025 } else { 0x1a1a1e }, a));
+        b.SetColor(&hex(if hot { 0x23201c } else { 0x1c1916 }, a));
         rt.FillRoundedRectangle(&rr(sr, 8.0), b);
         text(rt, gfx, b, &f_body, "Open Settings", rect(sr.left + 16.0, sr.top, 140.0, 40.0), TEXT, a, LEAD);
         if let Some(fi) = self.fonts.as_ref().map(|f| f.tray.clone()) {
@@ -993,17 +993,17 @@ impl Tour {
         let hov = self.ui.hover == Some(hit);
         let down = hov && self.ui.pressed == Some(hit);
         let fill = match (primary, hov, down) {
-            (true, _, true) => 0xe85c48,
-            (true, true, _) => 0xff7c69,
+            (true, _, true) => 0xe24e2e,
+            (true, true, _) => 0xff7550,
             (true, ..) => ACCENT,
-            (false, _, true) => 0x2e2e35,
-            (false, true, _) => 0x2a2a30,
-            _ => 0x222227,
+            (false, _, true) => 0x332e28,
+            (false, true, _) => 0x2e2a25,
+            _ => 0x26221e,
         };
         b.SetColor(&hex(fill, 1.0));
         rt.FillRoundedRectangle(&rr(r, 6.0), b);
         if !primary {
-            b.SetColor(&hex(0x313138, 1.0));
+            b.SetColor(&hex(0x35302a, 1.0));
             rt.DrawRoundedRectangle(&rr(inset(r, 0.5), 6.0), b, 1.0, None);
         }
         text(rt, gfx, b, font, label, r, if primary { 0x1a0d0a } else { TEXT }, 1.0, CENTER);
@@ -1061,7 +1061,7 @@ impl Tour {
                     0 => Action::Toggle(0),
                     1 => Action::View(option as _),
                     2 => Action::Timeline(option as _),
-                    _ => Action::Toggle(2),
+                    _ => Action::Accent(option as _),
                 };
                 TourAction::Style(row, act)
             }
@@ -1095,7 +1095,7 @@ impl Tour {
 fn copy_style(from: &Config, to: &mut Config) {
     to.expand_on_hover = from.expand_on_hover;
     to.idle_view = from.idle_view;
-    to.wave_timeline = from.wave_timeline;
-    to.album_tint = from.album_tint;
+    to.timeline = from.timeline;
+    to.accent_cover = from.accent_cover;
     to.locked = from.locked;
 }

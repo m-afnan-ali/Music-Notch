@@ -5,12 +5,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-13
+
+### Changed
+- **New look.** Warm black, paper-white text and one orange. Song names use Bricolage Grotesque and times use JetBrains Mono, both built into the app.
+- **New icon**: a record under the notch, with a bit of waveform on its label.
+- When the player opens, a record slides out from behind the cover and turns while the song plays.
+- The play button sits in an orange ring.
+- The settings window and the welcome tour use the new colors.
+- Saving settings can no longer leave a half-written file.
+
+### Added
+- **Writing waveform**: the new default timeline. It draws the song's sound as it plays, and the part still to come is a dotted line.
+- *Timeline style* now has three choices: Writing, OG waveform (the 1.4 look, still in the cover's colors) and Plain bar.
+- **Accent color**: Orange, or From cover, which takes the buttons, timeline and glow colors from the album art. Black and grey covers use white.
+- **Glow under the notch**: a faint light in the accent color while music plays. Clicks pass through it. Turn it off in Settings → Appearance.
+
 ### Security
 - Cover art is only read by Windows' own decoders for common image formats (JPEG, PNG, GIF, BMP, WebP), never by image codecs other software installed.
 - Screenshot and recording tools for developers are no longer part of the app.
-
-### Changed
-- Smaller app, and saving settings can no longer leave a half-written file.
 
 ### Fixed
 - Updating silently (for example with winget) now reopens the notch if it was running.

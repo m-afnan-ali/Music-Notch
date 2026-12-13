@@ -256,11 +256,11 @@ pub unsafe fn switch(
     b.SetColor(&hex(mix(track, accent, t), alpha));
     rt.FillRoundedRectangle(&rr(sw, 10.0), b);
     if t < 0.999 {
-        b.SetColor(&hex(0x8a8a94, alpha * (1.0 - t)));
+        b.SetColor(&hex(0x9a8e7e, alpha * (1.0 - t)));
         rt.DrawRoundedRectangle(&rr(inset(sw, 0.5), 9.5), b, 1.0, None);
     }
     let kx = lerp(sw.left + 10.0, sw.right - 10.0, v);
-    b.SetColor(&hex(mix(0xc8c8d0, 0xffffff, t), alpha));
+    b.SetColor(&hex(mix(0xd4cab8, 0xffffff, t), alpha));
     let cy = (sw.top + sw.bottom) / 2.0;
     rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: knob, radiusY: knob }, b);
 }

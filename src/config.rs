@@ -16,13 +16,17 @@ pub struct Config {
     pub opacity: i32,
     pub expand_on_hover: bool,
     pub hide_when_idle: bool,
-    pub album_tint: bool,
+    /// Accent color: false = the brand orange, true = picked from the cover.
+    pub accent_cover: bool,
+    /// A faint light under the notch in the accent color while music plays.
+    pub glow: bool,
     pub animate_bars: bool,
     pub locked: bool,
     /// Collapsed notch shows: 0 = song name, 1 = visualizer.
     pub idle_view: i32,
-    /// Expanded timeline: animated waveform (true) or classic bar.
-    pub wave_timeline: bool,
+    /// Expanded timeline: 0 = writing waveform, 1 = OG waveform (the 1.4
+    /// hills), 2 = plain bar.
+    pub timeline: i32,
     /// Scrolling over the notch changes the playing app's volume.
     pub scroll_volume: bool,
     /// Step aside (hide, stop staying on top) while a fullscreen app or a game
@@ -50,11 +54,12 @@ impl Default for Config {
             opacity: 100,
             expand_on_hover: true,
             hide_when_idle: false,
-            album_tint: true,
+            accent_cover: false,
+            glow: true,
             animate_bars: true,
             locked: false,
             idle_view: 0,
-            wave_timeline: true,
+            timeline: 0,
             scroll_volume: true,
             hide_fullscreen: true,
             peek_on_change: true,
@@ -98,11 +103,14 @@ impl Config {
                 ("monitor", _) => c.monitor = v.chars().filter(|c| !c.is_control()).take(64).collect(),
                 ("expand_on_hover", _) => c.expand_on_hover = b,
                 ("hide_when_idle", _) => c.hide_when_idle = b,
-                ("album_tint", _) => c.album_tint = b,
+                ("accent_cover", _) => c.accent_cover = b,
+                ("glow", _) => c.glow = b,
                 ("animate_bars", _) => c.animate_bars = b,
                 ("locked", _) => c.locked = b,
                 ("idle_view", Some(n)) => c.idle_view = n.clamp(0, 1),
-                ("wave_timeline", _) => c.wave_timeline = b,
+                ("timeline", Some(n)) => c.timeline = n.clamp(0, 2),
+                // Before 2.1: "classic" (a plain bar) stays a plain bar.
+                ("wave_timeline", _) if !b => c.timeline = 2,
                 ("scroll_volume", _) => c.scroll_volume = b,
                 ("hide_fullscreen", _) => c.hide_fullscreen = b,
                 ("peek_on_change", _) => c.peek_on_change = b,
@@ -127,10 +135,10 @@ impl Config {
         }
         let b = |v: bool| if v { 1 } else { 0 };
         let text = format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\nalbum_tint={}\nanimate_bars={}\nlocked={}\nidle_view={}\nwave_timeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
-            b(self.expand_on_hover), b(self.hide_when_idle), b(self.album_tint),
-            b(self.animate_bars), b(self.locked), self.idle_view, b(self.wave_timeline), b(self.scroll_volume),
+            b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
+            b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"), b(self.tour_done)
         );
         // Write a copy, then swap it in: a crash or full disk mid-save can't
@@ -272,6 +280,12 @@ mod tests {
         let mut c = Config::default();
         c.parse("anchor=2\nscale=120\nlocked=1\nhide_apps=Game.exe|tool.exe\nmonitor=\\\\.\\DISPLAY2");
         assert_eq!((c.anchor, c.scale, c.locked), (2, 120, true));
+        // Older files: a plain-bar timeline stays a plain bar.
+        let mut old = Config::default();
+        old.parse("wave_timeline=0\nalbum_tint=1");
+        assert_eq!((old.timeline, old.accent_cover), (2, false));
+        old.parse("timeline=9");
+        assert_eq!(old.timeline, 2);
         assert_eq!(c.hide_apps, ["game.exe", "tool.exe"]);
         assert_eq!(c.monitor, "\\\\.\\DISPLAY2");
     }

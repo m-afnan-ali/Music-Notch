@@ -30,4 +30,4 @@ Needs Rust 1.84+ (MSVC) and the Windows SDK.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The bundled fonts, Bricolage Grotesque and JetBrains Mono, are under the [SIL Open Font License 1.1](assets/fonts).
