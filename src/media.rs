@@ -39,6 +39,9 @@ pub struct Track {
     pub key: u64,
     pub thumb: Option<Arc<Vec<u8>>>,
     pub thumb_id: u64,
+    /// The player offers the previous song's cover: either the new one is late,
+    /// or both songs share it. Settled after `ART_SETTLE`.
+    pub art_held: bool,
     /// Which app is playing (its AppUserModelID, e.g. "Spotify.exe" or "Chrome").
     pub app: String,
     /// The player lets us jump to a position.
@@ -123,7 +126,7 @@ struct Sub {
 
 /// How long after a track change we keep re-checking the cover art. Players
 /// (Spotify especially) publish the new title first and the new art later.
-const ART_SETTLE: Duration = Duration::from_secs(8);
+pub const ART_SETTLE: Duration = Duration::from_secs(8);
 
 struct State {
     last_key: u64,
@@ -279,6 +282,7 @@ fn refresh(mgr: &Manager, sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<
         || cur.key != new.key
         || cur.playing != new.playing
         || cur.thumb_id != new.thumb_id
+        || cur.art_held != new.art_held
         || (cur.dur - new.dur).abs() > 0.5
         || (cur.position() - new.position()).abs() > 1.5
         || cur.shuffle != new.shuffle
@@ -317,12 +321,14 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
     // Right after a change, keep re-reading the art: the first copy is often
     // still the previous song's. Afterwards, only read it if we have none.
     let settling = st.settling();
+    let mut art_held = false;
     if settling || st.thumb.is_none() {
         if let Some(b) = read_thumb(&props) {
             let same_as_current = st.thumb.as_ref().is_some_and(|t| **t == b);
             // Two songs from the same album share art, so a match with the
             // previous track is only trusted once the settle window is over.
             let stale = settling && st.prev_thumb.as_ref().is_some_and(|t| **t == b);
+            art_held = stale && st.thumb.is_none();
             if !same_as_current && !stale {
                 st.thumb_id += 1;
                 st.thumb = Some(Arc::new(b));
@@ -383,6 +389,7 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
         key,
         thumb_id: if st.thumb.is_some() { st.thumb_id } else { 0 },
         thumb: st.thumb.clone(),
+        art_held,
         app,
         can_seek: can_seek && dur > 0.0,
         shuffle,

@@ -242,6 +242,8 @@ pub struct Notch {
     wave: [f32; WAVE_N],
     /// How many readings each part of `wave` averages.
     wave_n: [u32; WAVE_N],
+    /// The level drawn as the lowest bar, and the span up to the tallest.
+    wave_fit: (f32, f32),
     wave_seed: f32,
     /// Record rotation (radians) while the player is open and playing.
     spin: f32,
@@ -360,6 +362,7 @@ impl Notch {
             art_wait: None,
             wave: [-1.0; WAVE_N],
             wave_n: [0; WAVE_N],
+            wave_fit: (0.0, 1.0),
             wave_seed: 0.0,
             spin: 0.0,
             glow: Glow::new(hwnd),
@@ -612,6 +615,7 @@ impl Notch {
                 self.marquee_pause = 1.8;
                 self.wave = [-1.0; WAVE_N];
                 self.wave_n = [0; WAVE_N];
+                self.wave_fit = (0.0, 1.0);
                 self.wave_seed = (t.key % 997) as f32 * 0.37;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
@@ -635,6 +639,10 @@ impl Notch {
             if new_song {
                 self.cover_accent = cfg.accent_cover;
                 self.art_wait = Some(Instant::now() + std::time::Duration::from_secs_f32(ART_WAIT_SECS));
+            }
+            if self.track.art_held && self.art_wait.is_some() {
+                // Probably the same album: keep its colors until that is settled.
+                self.art_wait = Some(Instant::now() + crate::media::ART_SETTLE + std::time::Duration::from_secs(2));
             }
             self.decode_cover(gfx, cfg);
         } else {
@@ -814,6 +822,10 @@ impl Notch {
                 self.wave_n[i] = self.wave_n[i].saturating_add(1);
                 let old = self.wave[i].max(0.0);
                 self.wave[i] = old + (self.level - old) / self.wave_n[i] as f32;
+                // Ease toward the new range, so finished bars never jump.
+                let (low, span) = wave_range(&self.wave, i);
+                let k = 1.0 - (-dt / 1.2).exp();
+                self.wave_fit = (lerp(self.wave_fit.0, low, k), lerp(self.wave_fit.1, span, k));
             }
         }
         if cfg.animate_bars && playing && self.expand.value > 0.02 {
@@ -1563,7 +1575,7 @@ impl Notch {
         let left = x0 + ((x1 - x0) - (n - 1) as f32 * pitch) / 2.0;
         let px = x0 + frac.clamp(0.0, 1.0) * (x1 - x0);
         let acc = rgb(self.accent(), alpha);
-        let (low, span) = wave_range(&self.wave);
+        let (low, span) = self.wave_fit;
         for j in 0..n {
             let x = left + j as f32 * pitch;
             if x <= px {
@@ -2818,8 +2830,9 @@ fn arc_path(gfx: &Gfx, c: windows_numerics::Vector2, r: f32, a0: f32, a1: f32) -
 
 /// The quietest level heard and the span up to the loudest, so each song uses
 /// the timeline's full height. A very even song keeps its bars near the middle.
-fn wave_range(wave: &[f32]) -> (f32, f32) {
-    let heard = wave.iter().filter(|v| **v >= 0.0);
+/// Skips silence and part `now`, which is still being recorded.
+fn wave_range(wave: &[f32], now: usize) -> (f32, f32) {
+    let heard = wave.iter().enumerate().filter(|(i, v)| *i != now && **v > 0.05).map(|(_, v)| v);
     let (lo, hi) = heard.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
     if lo > hi {
         return (0.0, 1.0);
@@ -2882,10 +2895,11 @@ mod tests {
 
     #[test]
     fn waveform_uses_the_songs_own_range() {
-        assert_eq!(wave_range(&[-1.0; 4]), (0.0, 1.0)); // nothing heard yet
-        let (low, span) = wave_range(&[-1.0, 0.3, 0.9, 0.5]);
+        assert_eq!(wave_range(&[-1.0; 4], 0), (0.0, 1.0)); // nothing heard yet
+                                                           // silence and the part being recorded (the last one) don't count
+        let (low, span) = wave_range(&[0.0, 0.3, 0.9, 0.5, 0.1], 4);
         assert!((low - 0.3).abs() < 1e-5 && (span - 0.6).abs() < 1e-5);
-        let (low, span) = wave_range(&[0.8, 0.8]); // an even song: mid height, no blow-up
+        let (low, span) = wave_range(&[0.8, 0.8, -1.0], 2); // an even song: mid height, no blow-up
         assert!(((0.8 - low) / span - 0.5).abs() < 1e-5);
     }
 
