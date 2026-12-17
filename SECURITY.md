@@ -43,12 +43,12 @@ repository's GitHub Actions workflow from a specific commit.
 
 ```powershell
 # Compare with the matching line in SHA256SUMS.txt
-Get-FileHash .\Music-Notch-Setup-1.1.2.exe
+Get-FileHash .\Music-Notch-Setup-2.1.1.exe
 ```
 
 ```bash
 # With the GitHub CLI
-gh attestation verify Music-Notch-Setup-1.1.2.exe --repo m-afnan-ali/Music-Notch
+gh attestation verify Music-Notch-Setup-2.1.1.exe --repo m-afnan-ali/Music-Notch
 ```
 
 The exe isn't code-signed yet, so Windows SmartScreen may warn the first time you run it.

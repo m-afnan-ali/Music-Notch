@@ -53,6 +53,9 @@ def make(src, dst, axes, family=None, style=None):
         os2.usWeightClass = 700 if bold else 400
         os2.fsSelection = (os2.fsSelection & ~0b1100001) | (0b100000 if bold else 0b1000000)
         font["head"].macStyle = 1 if bold else 0
+        # Windows builds the family name from this table ("... 14pt"), and the
+        # app then can't find the font by its plain name.
+        del font["STAT"]
     font.save(OUT / dst)
     print(dst, (OUT / dst).stat().st_size, "bytes")
 

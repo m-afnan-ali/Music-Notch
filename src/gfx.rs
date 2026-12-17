@@ -571,6 +571,21 @@ mod tests {
         assert_eq!(image_format(b""), None);
     }
 
+    /// Windows must know the bundled fonts by the names the app asks for;
+    /// otherwise it quietly draws with another font.
+    #[test]
+    fn finds_the_bundled_fonts() {
+        unsafe {
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let fonts = load_brand(&dw).expect("the bundled fonts load");
+            for name in ["Bricolage Grotesque", "JetBrains Mono"] {
+                let (mut idx, mut exists) = (0u32, BOOL(0));
+                fonts.FindFamilyName(&HSTRING::from(name), &mut idx, &mut exists).unwrap();
+                assert!(exists.as_bool(), "{name} is missing");
+            }
+        }
+    }
+
     /// 8 × 8 test images (small art is scaled to 16, not to the size asked for).
     const PNG: &str = "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc00000009704859730000000100000001004f25c4d60000004549444154789c9d8e410a80400c0367c087edd3d69fe9cbb2b48808e2c539a429211081806935b7df686284c4d2761598d4f340bd1a6f7e04014e679d2161b0d7cee3b3b10035c0181b3c582ec40000000049454e44ae426082";
     const JPG: &str = "ffd8ffe000104a46494600010200000100010000fffe000f4c61766336332e312e31303200ffdb0043000814141714171b1b1b1b1b1b201e20212121202020202121212424242a2a2a2424242121242428282a2a2e2f2e2b2b2a2b2f2f3232323c3c3939464648565667ffc4006a0001000000000000000000000000000000050101010000000000000000000000000000020310000202020105010000000000000000000201110400210312b28334132211000102030607010000000000000000000111120203000413142122328151429105353134ffc00011080008000803011200021200031200ffda000c03010002110311003f0034572d5aa887f2682bfc1e8a0d89338994a5a5d53a285895af5abf8bb4b0fe8bac2745e629ba176b5ee6bd35b77229e74bc17db671aa088c56997679897a93047020cda26894a40692124a152418612731538bdff7afffd9";
