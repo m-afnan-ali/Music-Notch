@@ -236,7 +236,8 @@ pub struct Notch {
     palette_target: [[f32; 3]; 3],
     /// Buttons and the timeline use the cover's colors instead of the orange.
     cover_accent: bool,
-    /// A new song has no cover yet: when to stop waiting and drop the old colors.
+    /// A new song has no cover yet: when to stop waiting and drop the old
+    /// picture and colors.
     art_wait: Option<Instant>,
     /// Sound level heard at each part of the current song (below 0 = not yet).
     wave: [f32; WAVE_N],
@@ -569,7 +570,6 @@ impl Notch {
             None => [DEFAULT_ACCENT; 3],
         };
         self.cover_accent = cfg.accent_cover;
-        self.art_wait = None;
         self.kick();
     }
 
@@ -605,12 +605,17 @@ impl Notch {
         if t.active {
             let new_song = t.key != self.track.key || self.lay.title.is_none();
             if new_song {
-                self.prev_cover = self.cover.take();
+                // The next song in the same player: its cover often comes a moment
+                // later, or is the same one, so the old picture stays until then.
+                let keep = self.track.active && self.track.app == t.app && self.cover_px.is_some();
+                if !keep {
+                    self.prev_cover = self.cover.take();
+                    self.cover_px = None;
+                    self.cover_fade.reset(0.0, 1.0);
+                }
                 self.lay.prev_title = self.lay.title.take();
-                self.cover_px = None;
                 self.cover_thumb_id = 0;
                 self.change.reset(0.0, 1.0);
-                self.cover_fade.reset(0.0, 1.0);
                 self.marquee = 0.0;
                 self.marquee_pause = 1.8;
                 self.wave = [-1.0; WAVE_N];
@@ -641,7 +646,7 @@ impl Notch {
                 self.art_wait = Some(Instant::now() + std::time::Duration::from_secs_f32(ART_WAIT_SECS));
             }
             if self.track.art_held && self.art_wait.is_some() {
-                // Probably the same album: keep its colors until that is settled.
+                // Probably the same album: keep its cover until that is settled.
                 self.art_wait = Some(Instant::now() + crate::media::ART_SETTLE + std::time::Duration::from_secs(2));
             }
             self.decode_cover(gfx, cfg);
@@ -660,13 +665,21 @@ impl Notch {
         let Some(bytes) = self.track.thumb.clone() else { return };
         let px = ((64.0 * self.k).ceil() as u32).clamp(48, 256);
         self.cover_thumb_id = self.track.thumb_id;
-        // Art that arrives after the title (or gets corrected) still crossfades in.
-        if self.cover.is_some() || self.cover_px.is_some() {
-            self.prev_cover = self.cover.take();
-            self.cover_fade.reset(0.0, 1.0);
+        self.set_cover(gfx.decode_square(&bytes, px), cfg);
+    }
+
+    /// Crossfades to another cover (or to the music note) and its colors.
+    fn set_cover(&mut self, px: Option<(Vec<u8>, u32)>, cfg: &Config) {
+        self.art_wait = None;
+        // The same picture again (songs from one album) just stays.
+        if px != self.cover_px {
+            if self.cover_px.is_some() {
+                self.prev_cover = self.cover.take();
+                self.cover_fade.reset(0.0, 1.0);
+            }
+            self.cover = None;
+            self.cover_px = px;
         }
-        self.cover = None;
-        self.cover_px = gfx.decode_square(&bytes, px);
         self.retint(cfg);
     }
 
@@ -767,7 +780,7 @@ impl Notch {
 
         if let Some(t) = self.art_wait {
             if now >= t {
-                self.retint(cfg); // no cover came: back to the neutral colors
+                self.set_cover(None, cfg); // no cover came
             } else {
                 slow = true;
             }
@@ -2471,9 +2484,7 @@ impl Notch {
                 px[at + 3] = 255;
             }
         }
-        self.cover_px = Some((px, n));
-        self.cover = None;
-        self.retint(cfg);
+        self.set_cover(Some((px, n)), cfg);
     }
 
     /// The first demo song, frozen mid-play for screenshots.

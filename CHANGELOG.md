@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - Song names and headings now use Bricolage Grotesque. 2.1.0 included the font but showed Segoe UI instead.
 - The writing waveform shows the quiet and loud parts of loud songs instead of a nearly solid block.
+- The cover stays in place between songs from the same album instead of turning into a music note for a few seconds.
 - With the accent set to *From cover*, songs without a cover no longer keep the last song's colors.
 - Dark cover colors are lightened so the buttons and timeline stay easy to see.
 - The welcome tour can switch from *Plain bar* to *Writing*, and its practice notch keeps its glow.
