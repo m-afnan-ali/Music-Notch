@@ -135,6 +135,8 @@ const SWIPE_SKIP: f32 = 48.0;
 const PAPER: u32 = 0xefe7da;
 const GREY: u32 = 0xa89c8b;
 const ORANGE: [f32; 3] = [1.0, 0.353, 0.212];
+/// Covers often arrive a moment after the song's name.
+const ART_WAIT_SECS: f32 = 2.0;
 /// Parts of a song the writing waveform remembers the sound of.
 const WAVE_N: usize = 120;
 /// How far the glow reaches past the notch (logical px).
@@ -234,8 +236,12 @@ pub struct Notch {
     palette_target: [[f32; 3]; 3],
     /// Buttons and the timeline use the cover's colors instead of the orange.
     cover_accent: bool,
+    /// A new song has no cover yet: when to stop waiting and drop the old colors.
+    art_wait: Option<Instant>,
     /// Sound level heard at each part of the current song (below 0 = not yet).
     wave: [f32; WAVE_N],
+    /// How many readings each part of `wave` averages.
+    wave_n: [u32; WAVE_N],
     wave_seed: f32,
     /// Record rotation (radians) while the player is open and playing.
     spin: f32,
@@ -351,10 +357,12 @@ impl Notch {
             palette: [DEFAULT_ACCENT; 3],
             palette_target: [DEFAULT_ACCENT; 3],
             cover_accent: false,
+            art_wait: None,
             wave: [-1.0; WAVE_N],
+            wave_n: [0; WAVE_N],
             wave_seed: 0.0,
             spin: 0.0,
-            glow: Glow::new(),
+            glow: Glow::new(hwnd),
             meter: Meter::new(),
             has_meter: false,
             level: 0.0,
@@ -528,7 +536,7 @@ impl Notch {
     /// cover's main color (white for black and grey covers).
     fn accent(&self) -> [f32; 3] {
         if self.cover_accent {
-            self.palette[0]
+            readable(self.palette[0])
         } else {
             ORANGE
         }
@@ -536,7 +544,7 @@ impl Notch {
 
     fn glow_color(&self) -> [f32; 3] {
         if self.cover_accent {
-            self.palette[1]
+            readable(self.palette[1])
         } else {
             ORANGE
         }
@@ -545,7 +553,7 @@ impl Notch {
     /// The timeline's playhead.
     fn head_color(&self, a: f32) -> D2D1_COLOR_F {
         if self.cover_accent {
-            rgb(self.palette[2], a)
+            rgb(readable(self.palette[2]), a)
         } else {
             hex(PAPER, a)
         }
@@ -558,6 +566,7 @@ impl Notch {
             None => [DEFAULT_ACCENT; 3],
         };
         self.cover_accent = cfg.accent_cover;
+        self.art_wait = None;
         self.kick();
     }
 
@@ -602,6 +611,7 @@ impl Notch {
                 self.marquee = 0.0;
                 self.marquee_pause = 1.8;
                 self.wave = [-1.0; WAVE_N];
+                self.wave_n = [0; WAVE_N];
                 self.wave_seed = (t.key % 997) as f32 * 0.37;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
@@ -622,6 +632,10 @@ impl Notch {
                 self.badge = None;
             }
             self.track = t;
+            if new_song {
+                self.cover_accent = cfg.accent_cover;
+                self.art_wait = Some(Instant::now() + std::time::Duration::from_secs_f32(ART_WAIT_SECS));
+            }
             self.decode_cover(gfx, cfg);
         } else {
             // Keep the old text around so it can fade out gracefully.
@@ -743,6 +757,14 @@ impl Notch {
             }
         }
 
+        if let Some(t) = self.art_wait {
+            if now >= t {
+                self.retint(cfg); // no cover came: back to the neutral colors
+            } else {
+                slow = true;
+            }
+        }
+
         let mut fast = self.hover_pending.is_some();
         for s in self.springs() {
             fast |= s.step(dt);
@@ -786,8 +808,12 @@ impl Notch {
             // The writing waveform remembers what each part of the song sounded like.
             if playing && self.has_meter && self.track.dur > 0.0 {
                 let i = (self.track.position() / self.track.dur * WAVE_N as f64) as usize;
-                let w = &mut self.wave[i.min(WAVE_N - 1)];
-                *w = w.max(self.level);
+                let i = i.min(WAVE_N - 1);
+                // The average, not the loudest moment: every slice of a loud
+                // song has a loud moment, which would draw a solid block.
+                self.wave_n[i] = self.wave_n[i].saturating_add(1);
+                let old = self.wave[i].max(0.0);
+                self.wave[i] = old + (self.level - old) / self.wave_n[i] as f32;
             }
         }
         if cfg.animate_bars && playing && self.expand.value > 0.02 {
@@ -1537,14 +1563,18 @@ impl Notch {
         let left = x0 + ((x1 - x0) - (n - 1) as f32 * pitch) / 2.0;
         let px = x0 + frac.clamp(0.0, 1.0) * (x1 - x0);
         let acc = rgb(self.accent(), alpha);
+        let (low, span) = wave_range(&self.wave);
         for j in 0..n {
             let x = left + j as f32 * pitch;
             if x <= px {
                 let f = (x - x0) / (x1 - x0);
                 let heard = self.wave[((f * WAVE_N as f32) as usize).min(WAVE_N - 1)];
                 // Parts played before the notch was listening get a made-up shape.
-                let lvl =
-                    if heard >= 0.0 { (0.12 + heard * 0.95).min(1.0) } else { made_up(j as f32 + self.wave_seed) };
+                let lvl = if heard >= 0.0 {
+                    0.12 + 0.88 * clamp01((heard - low) / span)
+                } else {
+                    made_up(j as f32 + self.wave_seed)
+                };
                 let h = (3.0 + lvl * (max_h - 3.0)).round();
                 b.SetColor(&acc);
                 rt.FillRoundedRectangle(&rr(rect(x - bw / 2.0, cy - h / 2.0, bw, h), bw / 2.0), b);
@@ -2566,7 +2596,7 @@ unsafe extern "system" fn glow_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
 }
 
 impl Glow {
-    fn new() -> Self {
+    fn new(notch: HWND) -> Self {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         unsafe {
             let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
@@ -2587,7 +2617,9 @@ impl Glow {
                 0,
                 1,
                 1,
-                None,
+                // The tour's practice notch belongs to the tour window; so does its glow,
+                // which keeps the two together when that window comes forward.
+                GetWindow(notch, GW_OWNER).ok(),
                 None,
                 Some(hinst),
                 None,
@@ -2784,6 +2816,33 @@ fn arc_path(gfx: &Gfx, c: windows_numerics::Vector2, r: f32, a0: f32, a1: f32) -
     }
 }
 
+/// The quietest level heard and the span up to the loudest, so each song uses
+/// the timeline's full height. A very even song keeps its bars near the middle.
+fn wave_range(wave: &[f32]) -> (f32, f32) {
+    let heard = wave.iter().filter(|v| **v >= 0.0);
+    let (lo, hi) = heard.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    if lo > hi {
+        return (0.0, 1.0);
+    }
+    let span = (hi - lo).max(0.25);
+    ((lo + hi - span) / 2.0, span)
+}
+
+/// Mixes in white until a cover color is easy to see on the black notch
+/// (4.5:1 contrast). Deep blues and reds need it.
+fn readable(c: [f32; 3]) -> [f32; 3] {
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let light = |c: [f32; 3]| 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+    let mut out = c;
+    for step in 1..=20 {
+        if light(out) >= 0.175 {
+            break;
+        }
+        out = c.map(|v| lerp(v, 1.0, step as f32 / 20.0));
+    }
+    out
+}
+
 /// A plausible level for parts of a song played before the notch listened.
 fn made_up(x: f32) -> f32 {
     let v = ((x * 0.9).sin() * 0.55 + (x * 0.23 + 1.0).sin() * 0.35 + (x * 2.7).sin() * 0.18).abs();
@@ -2815,4 +2874,25 @@ fn back_out(x: f32) -> f32 {
 fn fmt_time(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_uses_the_songs_own_range() {
+        assert_eq!(wave_range(&[-1.0; 4]), (0.0, 1.0)); // nothing heard yet
+        let (low, span) = wave_range(&[-1.0, 0.3, 0.9, 0.5]);
+        assert!((low - 0.3).abs() < 1e-5 && (span - 0.6).abs() < 1e-5);
+        let (low, span) = wave_range(&[0.8, 0.8]); // an even song: mid height, no blow-up
+        assert!(((0.8 - low) / span - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dark_cover_colors_become_readable() {
+        let blue = readable([0.0, 0.27, 0.88]);
+        assert!(blue[0] > 0.1 && blue[2] > blue[1] && blue[1] > blue[0], "{blue:?}");
+        assert_eq!(readable(ORANGE), ORANGE); // bright enough already
+    }
 }

@@ -1057,7 +1057,8 @@ impl Tour {
             Hit::Style(row, option) => {
                 // Clicking the variation already chosen just shows it again.
                 let act = match row {
-                    _ if self.styles[row].target as usize == option => Action::None,
+                    // The timeline has a third style, not offered here, so always set it.
+                    _ if row != 2 && self.styles[row].target as usize == option => Action::None,
                     0 => Action::Toggle(0),
                     1 => Action::View(option as _),
                     2 => Action::Timeline(option as _),

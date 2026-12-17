@@ -90,7 +90,7 @@ const TOGGLES: [(&str, &str); 9] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
     ("Glow under the notch", "A faint light in the accent color while music plays"),
-    ("Animated equalizer", "Turn off to use the least CPU"),
+    ("Animated equalizer", "Turn off to save CPU. The waveform is then just a pattern"),
     ("Lock position", "Prevents dragging the notch by accident"),
     ("Scroll for volume", "Scroll over the notch to change the player's volume"),
     ("Hide during games and full screen", "Stays out of the way of full-screen apps"),
