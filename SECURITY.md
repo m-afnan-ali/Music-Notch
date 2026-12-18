@@ -56,6 +56,8 @@ The exe isn't code-signed yet, so Windows SmartScreen may warn the first time yo
 ## Build pipeline
 
 - Third-party GitHub Actions are pinned to exact commits; Dependabot proposes updates.
-- The workflow token has the least permissions it needs.
+- The job that builds can only read the repository. A separate job, for version tags only, signs and publishes the files.
+- Release builds use no shared cache.
+- The build fails if networking crates, networking features or networking DLLs turn up in the app.
 - Downloaded build tools are verified by SHA-256 hash and Authenticode signature.
 - Every build runs `cargo audit` against the RustSec advisory database, plus lint and unit tests.

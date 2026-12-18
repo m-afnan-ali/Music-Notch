@@ -6,6 +6,10 @@ name: Build & Release
 # installer, the portable exe, SHA-256 checksums, signed build provenance and
 # that version's CHANGELOG notes.
 #
+# Two jobs: "build" runs all the code (ours, dependencies, tools) and can only
+# read the repository. "release" runs on tags only, and is the one job that can
+# publish. It runs no project code; it signs and uploads what "build" made.
+#
 # Supply-chain hardening: third-party actions are pinned to exact commits
 # (Dependabot proposes updates), the token gets the least permissions needed,
 # and the Inno Setup download is verified by hash and signature.
@@ -23,9 +27,9 @@ jobs:
   build:
     runs-on: windows-latest
     permissions:
-      contents: write      # publish the release (tags only)
-      id-token: write      # sign build provenance
-      attestations: write  # store build provenance
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     defaults:
       run:
         shell: pwsh
@@ -41,7 +45,10 @@ jobs:
           toolchain: "1.89.0"
           components: rustfmt, clippy
 
+      # Never on tags: a release is built from scratch, so nothing left in the
+      # shared cache by an earlier run can end up in it.
       - name: Cache cargo
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Read version
@@ -61,6 +68,44 @@ jobs:
             Write-Error "Tag v$tag does not match Cargo.toml version ${{ steps.ver.outputs.version }}"
             exit 1
           }
+
+      # Early, so a tag without its changelog section fails before the build.
+      - name: Release notes from CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $text = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($v))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          $notes = $m.Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md has no notes for $v. Add a '## [$v] - YYYY-MM-DD' section." }
+          $notes += "`n`n---`n**Install:** download **Music-Notch-Setup-$v.exe** and run it. "
+          $notes += "Prefer no installer? Use the portable exe instead.`n`n"
+          $notes += "**Verify your download:** compare its SHA-256 with ``SHA256SUMS.txt`` "
+          $notes += "(PowerShell: ``Get-FileHash .\Music-Notch-Setup-$v.exe``), or check its signed build provenance with "
+          $notes += "``gh attestation verify Music-Notch-Setup-$v.exe --repo ${{ github.repository }}``."
+          Set-Content notes.md $notes -Encoding utf8
+
+      # The app never goes online. No networking library may be added, directly
+      # or through another crate. (The built exe is checked further down.)
+      - name: Check for networking code
+        run: |
+          $crates = '^(reqwest|hyper|ureq|curl|isahc|surf|attohttpc|minreq|http|httparse|h2|h3|quinn|tokio|async-std|smol|mio|socket2|' +
+            'rustls|native-tls|openssl|schannel|tungstenite|websocket|hickory|trust-dns|libp2p|tonic|warp|axum|actix|rocket|tiny_http|ipconfig)([-_].+)?$'
+          $names = @(Select-String -Path Cargo.lock -Pattern '^name = "(.+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+          if ($names -notcontains 'music-notch') { throw "Could not read Cargo.lock" }
+          $bad = @($names | Where-Object { $_ -match $crates })
+          if ($bad) { throw "Networking crates in Cargo.lock: $($bad -join ', ')" }
+
+          # Every feature switched on in any crate, as "name version|feature,feature".
+          $tree = @(cargo tree --locked --target all --all-features -e normal,build --prefix none --format '{p}|{f}')
+          if ($LASTEXITCODE -ne 0 -or -not ($tree -match '^windows v.*\|.*Media_Control')) { throw "Could not read the crate features" }
+          $bad = @($tree | ForEach-Object {
+            $name, $features = $_ -split '\|', 2
+            $features -split ',' | Where-Object { $_ -match '(^|_)(Web|Networking|NetworkManagement|BackgroundTransfer|MsXml|Urlmon)(_|$)' } |
+              ForEach-Object { "$name $_" }
+          } | Sort-Object -Unique)
+          if ($bad) { throw "Networking features switched on: $($bad -join ', ')" }
+          Write-Host "No networking crates or features"
 
       - name: Check formatting
         run: cargo fmt --check
@@ -91,20 +136,39 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # dumpbin reads what is inside the exe. No dumpbin means no checks, so stop.
+      - name: Find dumpbin
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere not found, so dumpbin can't be located" }
+          $dumpbin = & $vswhere -products '*' -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          if (-not $dumpbin) { throw "dumpbin not found, so the exe can't be checked" }
+          "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
+
       # The exe must keep its exploit protections.
       - name: Check exe hardening
         run: |
-          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $dumpbin) { Write-Warning "dumpbin not found; skipping"; exit 0 }
-          $h = & $dumpbin.FullName /NOLOGO /HEADERS target\release\music-notch.exe | Out-String
-          $l = & $dumpbin.FullName /NOLOGO /LOADCONFIG target\release\music-notch.exe | Out-String
-          $d = & $dumpbin.FullName /NOLOGO /DEPENDENTS target\release\music-notch.exe | Out-String
+          $h = & $env:DUMPBIN /NOLOGO /HEADERS target\release\music-notch.exe | Out-String
+          $l = & $env:DUMPBIN /NOLOGO /LOADCONFIG target\release\music-notch.exe | Out-String
+          $d = & $env:DUMPBIN /NOLOGO /DEPENDENTS target\release\music-notch.exe | Out-String
           foreach ($need in 'Dynamic base', 'NX compatible', 'High Entropy Virtual Addresses', 'Control Flow Guard', 'CET compatible') {
             if ($h -notmatch [regex]::Escape($need)) { throw "Missing exploit protection: $need" }
           }
           if ($l -notmatch '0800 Dependent Load Flag') { throw "DLLs are not restricted to System32" }
           if ($d -match 'VCRUNTIME') { throw "exe depends on the VC++ runtime" }
           Write-Host "Hardening OK"
+
+      # The app never goes online, so the exe must not load a networking DLL.
+      - name: Check exe has no networking DLLs
+        run: |
+          $exe = "target\release\music-notch.exe"
+          $dlls = @(& $env:DUMPBIN /NOLOGO /DEPENDENTS $exe | ForEach-Object { if ($_ -match '^\s+(\S+\.(dll|drv))\s*$') { $Matches[1].ToLower() } })
+          if ($LASTEXITCODE -ne 0 -or $dlls -notcontains 'kernel32.dll') { throw "Could not read the DLL list of $exe" }
+          $network = '^(ws2_32|wsock32|mswsock|winhttp|wininet|urlmon|webservices|websocket|webio|httpapi|dnsapi|iphlpapi|' +
+            'rasapi32|netapi32|wldap32|msxml\d|libcurl|(api|ext)-ms-win-.*(winsock|winhttp|wininet|httpapi|dnsapi|networking).*)\.(dll|drv)$'
+          $bad = @($dlls | Where-Object { $_ -match $network })
+          if ($bad) { throw "The exe loads networking DLLs: $($bad -join ', ')" }
+          Write-Host "No networking DLLs among $($dlls.Count) imports"
 
       # Pinned Inno Setup version, verified by hash and signature, installed to
       # a private folder, so every build uses exactly the same compiler.
@@ -189,29 +253,63 @@ jobs:
           name: music-notch-${{ steps.ver.outputs.version }}
           path: dist/*
 
+      - name: Upload release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: notes.md
+
+  # Tags only. The only job that can write, so it checks out and builds nothing.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write      # publish the release
+      id-token: write      # sign build provenance
+      attestations: write  # store build provenance
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download the built files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: music-notch-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Download release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-notes
+
+      # The version comes from the tag, through an environment variable, so
+      # nothing the build job produced is ever run as a command here.
+      - name: Files must match their checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          $want = "Music-Notch-$v-portable.exe", "Music-Notch-Setup-$v.exe"
+          $sums = @{}
+          foreach ($line in Get-Content dist\SHA256SUMS.txt) { $hash, $name = $line -split '  ', 2; $sums[$name] = $hash }
+          $have = @(Get-ChildItem dist -Filter *.exe | ForEach-Object Name)
+          if (Compare-Object $want $have) { throw "Unexpected files: $($have -join ', ')" }
+          foreach ($name in $want) {
+            if ((Get-FileHash "dist\$name" -Algorithm SHA256).Hash -ne $sums[$name]) { throw "Checksum mismatch: $name" }
+          }
+          if (-not (Get-Content notes.md -Raw).Trim()) { throw "Release notes are empty" }
+          Write-Host "Files OK"
+
       # Signed proof that these exact files were built here, from this commit.
       - name: Attest build provenance
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: dist/*.exe
 
-      - name: Release notes from CHANGELOG
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          $text = Get-Content CHANGELOG.md -Raw
-          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($v))\][^\n]*\n(.*?)(?=^## \[|\z)")
-          $notes = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "See CHANGELOG.md." }
-          $notes += "`n`n---`n**Install:** download **Music-Notch-Setup-$v.exe** and run it. "
-          $notes += "Prefer no installer? Use the portable exe instead.`n`n"
-          $notes += "**Verify your download:** compare its SHA-256 with ``SHA256SUMS.txt`` "
-          $notes += "(PowerShell: ``Get-FileHash .\Music-Notch-Setup-$v.exe``), or check its signed build provenance with "
-          $notes += "``gh attestation verify Music-Notch-Setup-$v.exe --repo ${{ github.repository }}``."
-          Set-Content notes.md $notes -Encoding utf8
-
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Music Notch ${{ github.ref_name }}
@@ -219,4 +317,5 @@ jobs:
           files: |
             dist/*.exe
             dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') }}
