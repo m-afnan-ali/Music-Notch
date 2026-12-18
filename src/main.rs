@@ -15,6 +15,7 @@ mod panel;
 mod record;
 mod settings;
 mod tour;
+mod tuck;
 mod volume;
 
 use std::cell::RefCell;
