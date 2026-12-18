@@ -6,9 +6,6 @@
 //! only the thread that can change the answer is listened to closely. A tucked
 //! strip lets the mouse through, so the pointer is read on a timer instead.
 
-// Not called yet: remove this when notch.rs and main.rs use the module.
-#![allow(dead_code)]
-
 use std::{
     ffi::c_void,
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
@@ -31,6 +28,8 @@ use windows::{
         },
     },
 };
+
+use crate::config::Config;
 
 /// Wait this long after a window event before looking, so a window drag causes
 /// at most ten checks a second.
@@ -301,7 +300,12 @@ pub struct Cover {
 }
 
 impl Cover {
-    /// Feed it every result of `Watch::check`.
+    /// The first check after not looking: that window was there already.
+    pub fn start(&mut self, covered: bool, now: Instant) {
+        self.since = covered.then(|| now.checked_sub(ARRIVE).unwrap_or(now));
+    }
+
+    /// Feed it every other result of `Watch::check`.
     pub fn set(&mut self, covered: bool, now: Instant) {
         self.since = covered.then(|| self.since.unwrap_or(now));
     }
@@ -330,6 +334,12 @@ const FAST_MS: u32 = 50;
 const SLOW_MS: u32 = 200;
 /// Still for this long before reading slowly.
 const STILL: Duration = Duration::from_millis(500);
+
+/// Whether the windows have to be watched: only while the notch can be seen or
+/// is about to be.
+pub fn wanted(cfg: &Config, hidden: bool, active: bool, shown: bool) -> bool {
+    cfg.tuck && !hidden && (active || shown || !cfg.hide_when_idle)
+}
 
 #[derive(Clone, Copy)]
 pub struct Pointer {
@@ -543,6 +553,20 @@ mod tests {
         assert!(!c.tucked(ms(700)));
         c.set(true, ms(800)); // starts over
         assert!(!c.tucked(ms(1300)));
+        c.start(true, ms(1300)); // it was there before we looked
+        assert!(c.tucked(ms(1300)));
+    }
+
+    #[test]
+    fn windows_are_watched_only_when_it_matters() {
+        let mut c = Config::default();
+        assert!(wanted(&c, false, false, false)); // gone over a maximized window: has to come back
+        assert!(!wanted(&c, true, true, true));
+        c.hide_when_idle = true;
+        assert!(wanted(&c, false, true, false) && wanted(&c, false, false, true));
+        assert!(!wanted(&c, false, false, false));
+        c.tuck = false;
+        assert!(!wanted(&c, false, true, true));
     }
 
     /// Runs (ms, x, y, pressed) samples and returns each step with its time.

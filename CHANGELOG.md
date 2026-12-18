@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Tuck**: over a maximized window the notch shrinks to a thin strip that shows how far the song is, so your tabs stay free. Clicks go through the strip. Rest the pointer on it to get the notch back. A new song doesn't open the player while it's tucked. On by default; turn it off in Settings → General.
 - **Only show my music apps**: choose which apps the notch follows in Settings → Apps. Apps you leave out never appear on it. Windows sees a browser as one app, so its sites can't be picked one by one. Until you turn this on, every app is followed as before.
 - When a song plays again, the Writing timeline shows its shape ahead in grey. This is kept in memory only and forgotten when the app closes.
 - *Check for updates* in Settings → About opens the latest release in your browser. The app itself still never goes online.

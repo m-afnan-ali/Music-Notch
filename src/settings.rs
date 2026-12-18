@@ -107,7 +107,7 @@ struct AppRow {
 }
 
 /// Switch labels and descriptions, by the index `toggle_value` and `main` use.
-const TOGGLES: [(&str, &str); 10] = [
+const TOGGLES: [(&str, &str); 11] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
     ("Glow under the notch", "A faint light in the accent color while music plays"),
@@ -118,6 +118,7 @@ const TOGGLES: [(&str, &str); 10] = [
     ("Peek on track change", "Briefly shows the title of the new song"),
     ("Start with Windows", "Opens Music Notch when you sign in"),
     ("Only show my music apps", "Apps you leave out never appear on the notch"),
+    ("Tuck over maximized windows", "Shrinks to a thin strip so your tabs stay free"),
 ];
 
 /// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.
@@ -160,7 +161,7 @@ pub struct SettingsWin {
     seg_view: Spring,
     seg_tl: Spring,
     seg_acc: Spring,
-    tog: [Spring; 10],
+    tog: [Spring; 11],
     rows: Vec<AppRow>,
     /// How far the app list is scrolled, and where its bar was grabbed.
     scroll: f32,
@@ -182,6 +183,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
         6 => cfg.hide_fullscreen,
         7 => cfg.peek_on_change,
         9 => cfg.only_my_apps,
+        10 => cfg.tuck,
         _ => startup,
     }
 }
@@ -189,7 +191,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
 impl SettingsWin {
     fn blank(ui: Panel<Hit>, cfg: &Config) -> Self {
         let startup = crate::config::autostart::enabled();
-        let mut tog = [Spring::new(0.0, 260.0); 10];
+        let mut tog = [Spring::new(0.0, 260.0); 11];
         for (i, t) in tog.iter_mut().enumerate() {
             let v = if toggle_value(cfg, startup, i) { 1.0 } else { 0.0 };
             t.reset(v, v);
@@ -756,8 +758,8 @@ impl SettingsWin {
         let rows = self.card(rt, b, y, &[64.0]);
         self.switch_row(rt, gfx, b, cfg, 8, rows[0]);
         let y = self.heading(rt, gfx, b, "Visibility", rows[0].bottom + 24.0);
-        let rows = self.card(rt, b, y, &[64.0, 64.0, 64.0]);
-        for (row, i) in rows.into_iter().zip([1, 6, 7]) {
+        let rows = self.card(rt, b, y, &[64.0; 4]);
+        for (row, i) in rows.into_iter().zip([1, 10, 6, 7]) {
             self.switch_row(rt, gfx, b, cfg, i, row);
         }
     }

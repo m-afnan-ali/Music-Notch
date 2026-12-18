@@ -176,6 +176,7 @@ struct Practice {
 fn practice_cfg() -> Config {
     Config {
         peek_on_change: false,
+        tuck: false,
         cover_clicks: HINT_CLICKS,
         mute_clicks: HINT_CLICKS,
         volume_hint: 1,
@@ -755,6 +756,8 @@ impl Tour {
                 self.draw_styles(rt, gfx, b, dx, a);
             }
             if i == S_FINISH {
+                let s = "Over a maximized window it shrinks to a strip. Rest the pointer on it to get it back.";
+                text(rt, gfx, b, &f_body, s, rect(40.0 + dx, 340.0, W - 80.0, 26.0), SUB, a, CENTER);
                 self.draw_startup(rt, gfx, b, dx, a);
             }
         }
@@ -967,7 +970,7 @@ impl Tour {
     unsafe fn draw_startup(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
         let Some(f_body) = self.fonts.as_ref().map(|f| f.button.clone()) else { return };
         let x0 = (W - (290.0 + 12.0 + 190.0)) / 2.0 + dx;
-        let r = rect(x0, 374.0, 290.0, 40.0);
+        let r = rect(x0, 384.0, 290.0, 40.0);
         let hot = self.ui.hover == Some(Hit::Startup);
         b.SetColor(&hex(if hot { 0x23201c } else { 0x1c1916 }, a));
         rt.FillRoundedRectangle(&rr(r, 8.0), b);

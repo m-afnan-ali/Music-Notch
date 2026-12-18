@@ -17,6 +17,7 @@ use crate::{
     gfx::*,
     media::{Cmd, Track},
     notch::{Hud, Notch},
+    tuck::Pointer,
 };
 
 /// Canvas in logical pixels, rendered at 2x.
@@ -140,6 +141,12 @@ enum Act {
     NoCover,
     Pause,
     Mute(bool),
+    /// A maximized window arrives, was there already, or goes away.
+    Maximize,
+    Covered,
+    Restore,
+    /// The music stops.
+    Stop,
 }
 
 /// A name, where the pointer is at which time, and what happens when.
@@ -148,7 +155,9 @@ type Sequence = (&'static str, &'static [(f32, f32, f32)], &'static [(f32, Act)]
 const AWAY: &[(f32, f32, f32)] = &[(0.0, 452.0, 200.0)];
 /// On the open player, right of the song name.
 const OPEN: &[(f32, f32, f32)] = &[(0.0, 300.0, 100.0)];
-const SEQUENCES: [Sequence; 12] = [
+/// On the strip at the top center.
+const ON_STRIP: (f32, f32) = (220.0, 3.0);
+const SEQUENCES: [Sequence; 26] = [
     ("new-album", OPEN, &[(1.0, Act::Song(1))]),
     ("new-album-tinted", OPEN, &[(1.0, Act::Song(2))]),
     ("same-album", OPEN, &[(1.0, Act::SameAlbum)]),
@@ -161,21 +170,52 @@ const SEQUENCES: [Sequence; 12] = [
     ("speaker", &[(0.0, 452.0, 200.0), (1.0, 380.0, 20.0), (1.9, 452.0, 200.0)], &[(1.4, Act::Mute(true))]),
     ("speaker-visualizer", &[(0.0, 452.0, 200.0), (1.0, 380.0, 20.0), (1.4, 452.0, 200.0)], &[]),
     ("volume-line", OPEN, &[]),
+    // Those that start with "tuck" get the timer that reads the pointer.
+    ("tuck", AWAY, &[(0.9, Act::Maximize)]),
+    ("tuck-untuck", AWAY, &[(0.0, Act::Covered), (1.0, Act::Restore)]),
+    ("tuck-wake", &[(0.0, 452.0, 200.0), (0.8, ON_STRIP.0, ON_STRIP.1), (1.9, 452.0, 200.0)], &[(0.0, Act::Covered)]),
+    (
+        "tuck-quick-pass",
+        &[(0.0, 452.0, 200.0), (1.0, 180.0, 3.0), (1.05, 210.0, 3.0), (1.1, 240.0, 3.0), (1.15, 452.0, 200.0)],
+        &[(0.0, Act::Covered)],
+    ),
+    ("tuck-song", AWAY, &[(0.0, Act::Covered), (1.0, Act::Song(2))]),
+    ("tuck-song-tinted", AWAY, &[(0.0, Act::Covered), (1.0, Act::Song(2))]),
+    ("tuck-paused", AWAY, &[(0.0, Act::Covered), (1.0, Act::Pause)]),
+    ("tuck-stopped", AWAY, &[(0.0, Act::Covered), (1.0, Act::Stop)]),
+    ("tuck-reduced", AWAY, &[(0.0, Act::Covered), (1.0, Act::Restore)]),
+    ("tuck-corner", AWAY, &[(0.4, Act::Maximize)]),
+    ("tuck-side", AWAY, &[(0.4, Act::Maximize)]),
+    ("tuck-float", AWAY, &[(0.4, Act::Maximize)]),
+    ("tuck-low", AWAY, &[(0.4, Act::Maximize)]),
+    ("tuck-bottom", AWAY, &[(0.4, Act::Maximize)]),
 ];
 
 /// `--snapshot <dir> --frames`: plays each sequence and saves its frames with
 /// the time in their names, to compare with the design.
 pub fn sequences(gfx: &Gfx, dir: &str) -> Result<()> {
     for (name, path, acts) in SEQUENCES {
-        set_reduced(name == "reduced");
+        set_reduced(name.ends_with("reduced"));
         let cfg = Config {
-            peek_on_change: false,
-            accent_cover: name == "new-album-tinted",
+            peek_on_change: name.starts_with("tuck"),
+            accent_cover: name.ends_with("tinted"),
+            anchor: match name {
+                "tuck-corner" => 2,
+                "tuck-side" => 0,
+                _ => 1,
+            },
+            y_off: match name {
+                "tuck-side" | "tuck-float" => px(40.0),
+                "tuck-low" => px(110.0),
+                "tuck-bottom" => px(SIZE.1 - 38.0),
+                _ => 0,
+            },
             idle_view: (name == "speaker-visualizer") as i32,
             volume_hint: (name != "volume-line") as i32,
             ..Default::default()
         };
         let mut n = stage(gfx, &cfg);
+        n.skip_name_intro();
         // Opening first takes longer than a sequence has.
         let warm = Instant::now();
         while warm.elapsed().as_secs_f32() < 1.0 {
@@ -214,13 +254,23 @@ pub fn sequences(gfx: &Gfx, dir: &str) -> Result<()> {
                         n.on_media(gfx, &cfg, song(&n, Cover::Wait));
                     }
                     Act::NoCover => n.on_media(gfx, &cfg, song(&n, Cover::None)),
-                    Act::Pause => n.track.playing = false,
+                    Act::Pause => {
+                        n.track.playing = false;
+                        n.update_targets(&cfg);
+                    }
+                    Act::Maximize => n.windows_changed(true, &cfg),
+                    Act::Covered => n.start_tuck(true, &cfg),
+                    Act::Restore => n.windows_changed(false, &cfg),
+                    Act::Stop => n.on_media(gfx, &cfg, Track::default()),
                     Act::Mute(on) => n.show_hud(Hud::Mute(on)),
                 }
             }
             let at = path[path.iter().rposition(|p| p.0 <= t).unwrap_or(0)];
             let (x, y) = n.to_client(px(at.1), px(at.2));
             n.mouse_move(x, y, &cfg);
+            if name.starts_with("tuck") {
+                n.tuck_timer(Some(Pointer { x: px(at.1), y: px(at.2), pressed: false }), &cfg);
+            }
             n.tick(gfx, &cfg);
             if t >= shot {
                 shot += if name == "volume-line" { 0.12 } else { 0.03 };

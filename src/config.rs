@@ -35,6 +35,8 @@ pub struct Config {
     /// Step aside (hide, stop staying on top) while a fullscreen app or a game
     /// covers the notch's screen.
     pub hide_fullscreen: bool,
+    /// Shrink to a thin strip over maximized windows.
+    pub tuck: bool,
     /// Briefly expand when a new song starts.
     pub peek_on_change: bool,
     /// Lower-case exe names the notch always hides over (e.g. "fc26.exe").
@@ -91,6 +93,7 @@ impl Default for Config {
             timeline: 0,
             scroll_volume: true,
             hide_fullscreen: true,
+            tuck: true,
             peek_on_change: true,
             hide_apps: Vec::new(),
             only_my_apps: false,
@@ -155,6 +158,7 @@ impl Config {
                 ("wave_timeline", _) if !b => c.timeline = 2,
                 ("scroll_volume", _) => c.scroll_volume = b,
                 ("hide_fullscreen", _) => c.hide_fullscreen = b,
+                ("tuck", _) => c.tuck = b,
                 ("peek_on_change", _) => c.peek_on_change = b,
                 ("cover_clicks", Some(n)) => c.cover_clicks = n.clamp(0, HINT_CLICKS),
                 ("mute_clicks", Some(n)) => c.mute_clicks = n.clamp(0, HINT_CLICKS),
@@ -237,11 +241,11 @@ impl Config {
         let b = |v: bool| if v { 1 } else { 0 };
         let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
         format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
-            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"),
+            b(self.hide_fullscreen), b(self.tuck), b(self.peek_on_change), self.hide_apps.join("|"),
             b(self.only_my_apps), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
             b(self.tour_done)
         )
@@ -443,6 +447,22 @@ mod tests {
         assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
         back.parse("cover_clicks=99999999999\nmute_clicks=x\nvolume_hint=");
         assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
+    }
+
+    #[test]
+    fn tuck_is_on_until_turned_off() {
+        // Also for files from before 2.2, which don't mention it.
+        let mut c = Config::default();
+        c.parse("anchor=1\npeek_on_change=0\ntour_done=1");
+        assert!(c.tuck && !c.peek_on_change);
+        c.tuck = false;
+        let mut back = Config::default();
+        back.parse(&c.text());
+        assert!(!back.tuck);
+        back.parse("tuck=1");
+        assert!(back.tuck);
+        back.parse("tuck=banana"); // like every other switch
+        assert!(!back.tuck);
     }
 
     #[test]

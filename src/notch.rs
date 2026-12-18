@@ -31,6 +31,8 @@ use crate::{
     gfx::*,
     hints::VolumeLine,
     media::{Cmd, Track},
+    strip::{self, STRIP},
+    tuck,
     wave::{Look, Wave},
 };
 
@@ -107,6 +109,8 @@ impl FrameClock {
     }
 }
 pub const T_TRIM: usize = 3;
+/// Waits to tuck, and reads the pointer while tucked. See `Notch::arm_tuck`.
+pub const T_TUCK: usize = 6;
 
 // Logical (96-dpi, 100%) geometry.
 const IDLE: (f32, f32) = (130.0, 30.0);
@@ -128,6 +132,9 @@ const EXP_ARTIST_W: f32 = 178.0;
 const HIST: usize = 64;
 /// How long the notch peeks open when a new song starts.
 const PEEK_SECS: f32 = 3.5;
+/// How long the pointer has to be on the notch to open it, and off it to close it.
+const ENTER: std::time::Duration = std::time::Duration::from_millis(120);
+const LEAVE: std::time::Duration = std::time::Duration::from_millis(350);
 /// How long the song name shows before the visualizer takes over.
 const NAME_SECS: f32 = 4.0;
 const MARQUEE_GAP: f32 = 40.0;
@@ -391,6 +398,26 @@ pub struct Notch {
     /// Timeline hit area plus the x range the playhead moves across.
     timeline_hit: Option<(D2D_RECT_F, f32, f32)>,
     peek_until: Option<Instant>,
+    // tucking over maximized windows
+    /// How tucked it looks: 0 = the bar or the player, 1 = the strip.
+    tuck: Spring,
+    /// What lies under the bar.
+    under: tuck::Cover,
+    /// `under` said to tuck when the targets were last set.
+    covered: bool,
+    /// It is the strip, or on its way there. The mouse goes through it, so it
+    /// is read on a timer by `rest`.
+    tucked: bool,
+    rest: Option<tuck::Rest>,
+    /// The pointer woke the bar and hasn't opened it yet.
+    awake: bool,
+    /// Opened from just beside the bar, where no mouse messages arrive.
+    beside: bool,
+    /// The pointer left the bar: don't tuck before this.
+    stay_until: Option<Instant>,
+    tuck_ms: u32,
+    /// Where the strip's playhead was drawn. `None` draws the strip again.
+    strip_head: Option<Option<i32>>,
     // small icon of the playing app on the cover
     badge_app: String,
     badge_px: Option<(Vec<u8>, u32)>,
@@ -516,6 +543,16 @@ impl Notch {
             cover_hit: None,
             timeline_hit: None,
             peek_until: None,
+            tuck: Spring::new(0.0, 170.0),
+            under: tuck::Cover::default(),
+            covered: false,
+            tucked: false,
+            rest: None,
+            awake: false,
+            beside: false,
+            stay_until: None,
+            tuck_ms: 0,
+            strip_head: None,
             badge_app: String::new(),
             badge_px: None,
             badge: None,
@@ -583,7 +620,39 @@ impl Notch {
     }
 
     fn pill_rect(&self, cfg: &Config) -> D2D_RECT_F {
-        let (pw, ph) = (self.w.value, self.h.value);
+        let r = self.pill_at(cfg, (self.w.value, self.h.value));
+        let t = self.tuck.value;
+        if t <= 0.0 {
+            return r;
+        }
+        // Ends up on whole pixels, without a jump on the way there.
+        let (from, to, k) = (self.pill_at(cfg, STRIP), self.strip_rect(cfg), self.k);
+        let toward = |v: f32, from: f32, to: i32| v + (to as f32 / k - from) * t;
+        D2D_RECT_F {
+            left: toward(r.left, from.left, to.left),
+            top: toward(r.top, from.top, to.top),
+            right: toward(r.right, from.right, to.right),
+            bottom: toward(r.bottom, from.bottom, to.bottom),
+        }
+    }
+
+    /// Where the strip is on the surface, in its pixels.
+    fn strip_rect(&self, cfg: &Config) -> RECT {
+        let k = self.k;
+        let keep = if self.e_bottom {
+            strip::Keep::Bottom((self.mon_rect.bottom - self.pos.1).min(self.size.1))
+        } else if self.grow_up {
+            strip::Keep::Bottom((self.grow_line() * k).round() as i32)
+        } else if self.e_top {
+            strip::Keep::Top(0)
+        } else {
+            strip::Keep::Top((2.0 * k).round() as i32)
+        };
+        strip::place(k, cfg.anchor, self.size.0, (EAR * k) as i32, keep)
+    }
+
+    /// Where the notch is on the surface at a given size (logical px).
+    fn pill_at(&self, cfg: &Config, (pw, ph): (f32, f32)) -> D2D_RECT_F {
         let x = match cfg.anchor {
             0 => EAR,
             2 => WIN_W - EAR - pw,
@@ -604,18 +673,28 @@ impl Notch {
     pub fn update_targets(&mut self, cfg: &Config) {
         let has = self.track.active;
         let hover = self.force_hover.unwrap_or(self.hover);
+        let now = Instant::now();
+        self.covered = self.under.tucked(now);
+        let away = self.covered && !self.in_use(cfg, now);
+        // The strip stays a strip while it fades out after the music.
+        let was = self.tucked;
+        self.set_tucked(away && (has || self.tucked), now);
+        let tucked = self.tucked;
         let peeking = self.peek_until.is_some_and(|t| Instant::now() < t);
         let scrub_full = self.scrubbing && self.expand.value > 0.5;
-        let exp = has && !self.dragging && ((hover && cfg.expand_on_hover) || peeking || scrub_full);
+        let exp = has && !tucked && !self.dragging && ((hover && cfg.expand_on_hover) || peeking || scrub_full);
         // Expand-on-hover off: hovering opens a small drawer instead.
-        let drawer = has && !exp && !self.dragging && !cfg.expand_on_hover && (hover || self.scrubbing);
+        let drawer = has && !exp && !tucked && !self.dragging && !cfg.expand_on_hover && (hover || self.scrubbing);
         self.drawer.target = if drawer { 1.0 } else { 0.0 };
         if !drawer {
             self.drawer_ready = None;
         }
         self.presence.target = if has { 1.0 } else { 0.0 };
         self.expand.target = if exp { 1.0 } else { 0.0 };
-        let (tw, th) = if exp {
+        self.tuck.target = if tucked { 1.0 } else { 0.0 };
+        let (tw, th) = if tucked {
+            STRIP
+        } else if exp {
             EXPANDED
         } else if drawer {
             (COLLAPSED.0 + DRAWER_W, COLLAPSED.1)
@@ -629,12 +708,184 @@ impl Notch {
         }
         self.w.target = tw;
         self.h.target = th;
-        self.vis.target = if !has && cfg.hide_when_idle { 0.0 } else { 1.0 };
+        self.vis.target = if !has && (cfg.hide_when_idle || away) { 0.0 } else { 1.0 };
         self.play.target = if has && self.track.playing { 1.0 } else { 0.0 };
         let name_time = self.name_until.is_some_and(|t| Instant::now() < t);
         let viz = has && self.track.playing && cfg.idle_view == 1 && !name_time;
         self.viz.target = if viz { 1.0 } else { 0.0 };
+        if (tucked || was) && !self.win_shown {
+            // While hidden it doesn't have to morph from or into the strip.
+            for s in [&mut self.w, &mut self.h, &mut self.expand, &mut self.drawer, &mut self.tuck] {
+                s.snap();
+            }
+        }
+        self.arm_tuck(now);
         self.kick();
+    }
+
+    // ------------------------------------------------------------- tucking
+
+    /// The closed bar and its screen, in screen pixels.
+    pub fn bar_on_screen(&self, cfg: &Config) -> (RECT, RECT) {
+        let (x, y) = self.collapsed_origin(cfg);
+        let (w, h) = (COLLAPSED.0 * self.k, COLLAPSED.1 * self.k);
+        let bar = RECT {
+            left: x.round() as i32,
+            top: y.round() as i32,
+            right: (x + w).round() as i32,
+            bottom: (y + h).round() as i32,
+        };
+        (bar, self.mon_rect)
+    }
+
+    /// The area that wakes the strip, in screen pixels.
+    fn wake_area(&self, cfg: &Config) -> RECT {
+        let (r, (x, y)) = (self.strip_rect(cfg), self.pos);
+        // Without a screen edge to stop the pointer it is harder to hit.
+        let more = if self.floating() { (4.0 * self.k).round() as i32 } else { 0 };
+        RECT { left: x + r.left, top: y + r.top - more, right: x + r.right, bottom: y + r.bottom + more }
+    }
+
+    /// What was found under the bar when the notch started to look.
+    pub fn start_tuck(&mut self, covered: bool, cfg: &Config) {
+        self.under.start(covered, Instant::now());
+        self.update_targets(cfg);
+    }
+
+    /// What is under the bar now.
+    pub fn windows_changed(&mut self, covered: bool, cfg: &Config) {
+        let now = Instant::now();
+        self.under.set(covered, now);
+        if self.under.tucked(now) != self.covered {
+            self.update_targets(cfg);
+        } else {
+            self.arm_tuck(now);
+        }
+    }
+
+    /// Back to the bar at once, whatever is under it.
+    pub fn untuck(&mut self, cfg: &Config) {
+        self.under = tuck::Cover::default();
+        (self.awake, self.rest, self.stay_until) = (false, None, None);
+        self.update_targets(cfg);
+    }
+
+    /// Whether something keeps it from tucking.
+    fn in_use(&self, cfg: &Config, now: Instant) -> bool {
+        self.force_hover.unwrap_or(self.hover)
+            || self.awake
+            || self.drag.is_some()
+            || self.scrubbing
+            || self.hud_until.is_some()
+            || self.stay_until.is_some_and(|t| now < t)
+            || self.mouse.is_some_and(|(x, y)| self.pill_contains(cfg, x, y))
+    }
+
+    /// The only place that lets the mouse through the notch or takes it back.
+    fn set_tucked(&mut self, on: bool, now: Instant) {
+        if on != self.tucked {
+            self.tucked = on;
+            tuck::click_through(self.hwnd, on);
+            if on {
+                // From here on there are no mouse messages.
+                (self.mouse, self.tracking, self.in_eq) = (None, false, false);
+                (self.hover_pending, self.peek_until) = (None, None);
+            }
+        }
+        if !(on && self.track.active) {
+            if !self.awake {
+                self.rest = None;
+            }
+        } else if self.rest.is_none() {
+            self.rest = Some(tuck::Rest::new(self.k, now));
+        }
+    }
+
+    /// Sets the timer for what comes next: reading the pointer, or tucking.
+    fn arm_tuck(&mut self, now: Instant) {
+        let ms = |d: std::time::Duration| d.as_millis() as u32 + 1;
+        let left = |t: Instant| t.checked_duration_since(now).map(ms);
+        let next = if self.beside {
+            Some(50)
+        } else if let Some(rest) = &self.rest {
+            rest.next_ms(now)
+        } else {
+            self.under.wait(now).map(ms).or(self.stay_until.filter(|_| self.under.tucked(now)).and_then(left))
+        };
+        let next = next.unwrap_or(0);
+        if next != self.tuck_ms && !self.hwnd.is_invalid() {
+            self.tuck_ms = next;
+            unsafe {
+                if next == 0 {
+                    let _ = KillTimer(Some(self.hwnd), T_TUCK);
+                } else {
+                    SetTimer(Some(self.hwnd), T_TUCK, next, None);
+                }
+            }
+        }
+    }
+
+    /// The time set by `arm_tuck` has passed. `p` is where the mouse is now.
+    pub fn tuck_timer(&mut self, p: Option<tuck::Pointer>, cfg: &Config) {
+        let now = Instant::now();
+        let wake = self.wake_area(cfg);
+        if self.beside {
+            let inside =
+                |p: tuck::Pointer| (wake.left..wake.right).contains(&p.x) && (wake.top..wake.bottom).contains(&p.y);
+            if p.is_some_and(inside) {
+                return;
+            }
+            self.beside = false;
+            if self.mouse.is_none() {
+                self.set_hover(false);
+            }
+        }
+        // What's beside the bar but wakes it counts as the bar.
+        let (b, _) = self.bar_on_screen(cfg);
+        let bar = RECT { top: b.top.min(wake.top), bottom: b.bottom.max(wake.bottom), ..b };
+        let Some(rest) = &mut self.rest else {
+            self.update_targets(cfg); // waited long enough to tuck
+            return;
+        };
+        match rest.sample(p, &wake, &bar, now) {
+            None => return self.arm_tuck(now),
+            Some(tuck::Step::Wake) => self.awake = true,
+            Some(tuck::Step::Open) => {
+                (self.awake, self.rest) = (false, None);
+                self.open_at(p, cfg);
+            }
+            Some(tuck::Step::Left) => {
+                (self.awake, self.rest) = (false, None);
+                self.stay_until = Some(now + LEAVE);
+            }
+        }
+        self.update_targets(cfg);
+    }
+
+    /// Opens the way hovering does, with the pointer at `p`.
+    fn open_at(&mut self, p: Option<tuck::Pointer>, cfg: &Config) {
+        let Some(p) = p else { return };
+        let (x, y) = (p.x - self.pos.0 - self.shown.0, p.y - self.pos.1 - self.shown.1);
+        let (lx, ly) = self.logical(x, y);
+        self.beside = !contains(&self.pill_at(cfg, COLLAPSED), lx, ly);
+        if !self.beside {
+            // The pointer may not have moved since the bar came back. This also
+            // asks Windows to tell when it leaves.
+            self.tracking = false;
+            self.mouse_move(x, y, cfg);
+        }
+        self.hover_pending = None;
+        self.hover = !self.in_eq; // there it can be clicked to mute instead
+    }
+
+    /// What the strip's line shows: nothing without the song's length.
+    fn strip_line(&self, room: f32) -> Option<i32> {
+        (self.track.dur > 0.0).then(|| strip::head(self.playhead(self.track.position()), room))
+    }
+
+    /// The line's length in pixels.
+    fn strip_room(&self) -> f32 {
+        (STRIP.0 * self.k).round() - 2.0 * strip::marks(self.k).pad as f32
     }
 
     /// Play ring, timeline, active shuffle / repeat: the orange, or the
@@ -723,7 +974,7 @@ impl Notch {
     }
 
     /// Every animated value.
-    fn springs(&mut self) -> [&mut Spring; 12] {
+    fn springs(&mut self) -> [&mut Spring; 13] {
         [
             &mut self.w,
             &mut self.h,
@@ -737,6 +988,7 @@ impl Notch {
             &mut self.cover_fade,
             &mut self.hud,
             &mut self.drawer,
+            &mut self.tuck,
         ]
     }
 
@@ -770,7 +1022,7 @@ impl Notch {
                 self.wave_seed = (t.key % 997) as f32 * 0.37;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
-                if cfg.peek_on_change && !self.suppressed && !self.hidden {
+                if cfg.peek_on_change && !self.suppressed && !self.hidden && !self.tucked {
                     self.peek_until = Some(Instant::now() + std::time::Duration::from_secs_f32(PEEK_SECS));
                 }
                 if let Some(f) = &self.fonts {
@@ -828,7 +1080,7 @@ impl Notch {
             self.lay.prev_exp_title = self.lay.exp_title.take();
             self.lay.prev_exp_artist = self.lay.exp_artist.take();
         }
-        if (open || self.drawer.value > 0.3) && self.track.active && self.track.dur > 0.0 && !reduced() {
+        if (open || self.drawer.value > 0.3 || self.tucked) && self.track.active && self.track.dur > 0.0 && !reduced() {
             let from = self.swap.playhead(now, (self.track.position() / self.track.dur) as f32);
             if self.swap.back(now).is_none() {
                 self.old_wave = Some((self.wave.look(), self.wave_seed));
@@ -937,8 +1189,7 @@ impl Notch {
         let dt = raw.min(0.05);
 
         if let Some((want, since)) = self.hover_pending {
-            let delay = if want { 0.12 } else { 0.35 };
-            if (now - since).as_secs_f32() >= delay {
+            if now - since >= if want { ENTER } else { LEAVE } {
                 self.hover_pending = None;
                 if self.hover != want {
                     self.hover = want;
@@ -964,6 +1215,7 @@ impl Notch {
             if now >= t {
                 self.hud_until = None;
                 self.hud.target = 0.0;
+                self.update_targets(cfg); // it may tuck now
             } else {
                 slow = true; // wake up to hide it
             }
@@ -972,7 +1224,7 @@ impl Notch {
             if now >= t {
                 self.name_until = None;
                 self.update_targets(cfg);
-            } else if cfg.idle_view == 1 {
+            } else if cfg.idle_view == 1 && !self.tucked {
                 slow = true; // wake up in time to switch to the visualizer
             }
         }
@@ -981,9 +1233,17 @@ impl Notch {
         if self.expand.value == 1.0 {
             self.change.snap(); // the closed bar's song name is out of sight
         }
+        if self.tuck.value >= 0.4 && self.tucked {
+            // Out of sight on the strip.
+            for s in [&mut self.change, &mut self.cover_fade, &mut self.viz, &mut self.swipe] {
+                s.snap();
+            }
+        }
         for s in self.springs() {
             fast |= s.step(dt);
         }
+        // Nothing but the strip is left, and it's done moving.
+        let strip = self.tucked && self.tuck.value == 1.0;
 
         if self.swap.step(now) {
             self.label = self.new_label();
@@ -995,11 +1255,11 @@ impl Notch {
 
         let ka = 1.0 - (-dt * 12.0).exp();
         // On an open player in orange, only the timeline row shows these colors.
-        let tinted = self.cover_accent || self.expand.value < 1.0;
+        let tinted = self.cover_accent || (self.expand.value < 1.0 && !strip);
         for c in 0..3 {
             for i in 0..3 {
                 let d = self.palette_target[c][i] - self.palette[c][i];
-                if d.abs() > 0.004 {
+                if d.abs() > 0.004 && (tinted || !strip) {
                     self.palette[c][i] += d * ka;
                     fast |= tinted;
                 } else {
@@ -1009,7 +1269,8 @@ impl Notch {
         }
 
         let playing = self.track.active && self.track.playing;
-        let eq_anim = cfg.animate_bars && (playing || self.play.value > 0.01) && self.vis.value > 0.01;
+        let eq_anim =
+            cfg.animate_bars && self.tuck.value < 0.4 && (playing || self.play.value > 0.01) && self.vis.value > 0.01;
         if eq_anim {
             self.phase += dt;
             // Live level from the system output, or a soft procedural pulse.
@@ -1045,7 +1306,7 @@ impl Notch {
         let mut marquee_fast = false;
         if reduced() {
             self.marquee = 0.0;
-        } else if self.track.active && total > COL_TEXT_W && a_col > 0.01 {
+        } else if self.track.active && total > COL_TEXT_W && a_col > 0.01 && self.tuck.value < 0.4 {
             if self.marquee_pause > 0.0 {
                 self.marquee_pause -= raw;
                 slow = true;
@@ -1067,15 +1328,23 @@ impl Notch {
         // When only the bars or the scrolling title move, repaint just those pixels.
         let still = !std::mem::replace(&mut self.redraw_all, fast) && !fast;
         let on_viz = self.viz.value > 0.5 && self.speaker.value(now) > 0.0;
-        let calm = self.hud.value < 0.001 && self.drawer.value < 0.001 && !on_viz;
+        let calm = self.tuck.value < 0.001 && self.hud.value < 0.001 && self.drawer.value < 0.001 && !on_viz;
         self.partial_open = still && calm && self.expand.value == 1.0 && !self.scrubbing;
         // The OG waveform moves all the time. The others just crawl along.
         self.row_due = cfg.timeline == 1 || (now - self.row_at).as_secs_f32() >= TIMELINE_SECS;
         let partial = self.partial_open || (still && calm && (eq_anim || marquee_fast) && self.expand.value < 0.01);
         self.partial_viz = self.viz.value > 0.5;
         self.partial_text = !self.partial_viz && marquee_fast;
-        // With reduced motion nothing on the closed bar moves by itself.
-        if !(partial && reduced() && !self.partial_open) {
+        if strip && !fast {
+            // Only where the playhead is can change by itself.
+            let head = Some(self.strip_line(self.strip_room()));
+            if self.strip_head != head {
+                self.render_frame(gfx, cfg, false);
+                self.strip_head = head;
+            }
+        } else if !(partial && reduced() && !self.partial_open) {
+            // With reduced motion nothing on the closed bar moves by itself.
+            self.strip_head = None;
             self.render_frame(gfx, cfg, partial);
         }
 
@@ -1085,6 +1354,8 @@ impl Notch {
             16
         } else if eq_anim || marquee_fast {
             33
+        } else if strip && playing && self.track.dur > 0.0 {
+            strip::next_move(self.track.position(), self.track.dur, self.strip_room())
         } else if slow {
             250
         } else {
@@ -1372,6 +1643,7 @@ impl Notch {
         let amount = if cfg.glow && self.win_shown {
             let e = clamp01(self.expand.value);
             (0.34 + 0.12 * e)
+                * (1.0 - clamp01(self.tuck.value))
                 * clamp01(self.play.value)
                 * clamp01(self.presence.value)
                 * clamp01(self.vis.value)
@@ -1425,6 +1697,10 @@ impl Notch {
         if !want {
             self.glow.hide();
         }
+    }
+
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed
     }
 
     pub fn is_shown(&self) -> bool {
@@ -1491,7 +1767,7 @@ impl Notch {
             let (r_tl, r_tr, r_br, r_bl) =
                 (corner(top || left), corner(top || right), corner(bot || right), corner(bot || left));
             let (ear_tl, ear_tr, ear_bl, ear_br) = (top && !left, top && !right, bot && !left, bot && !right);
-            let e = EAR * 0.9;
+            let e = (EAR * 0.9).min(h - rad);
 
             let g = gfx.d2d.CreatePathGeometry().ok()?;
             let s = g.Open().ok()?;
@@ -1554,26 +1830,97 @@ impl Notch {
     }
 
     unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, cfg: &Config, row_only: bool) {
-        let (Some(b), Some(f)) = (self.brush.clone(), self.fonts.clone()) else { return };
+        let Some(b) = self.brush.clone() else { return };
         let r = self.pill_rect(cfg);
         let t = clamp01(self.expand.value);
-        let pres = clamp01(self.presence.value);
-
-        if !row_only {
-            if let Some(geo) = self.shape(gfx, r, t) {
-                b.SetColor(&hex(0x000000, 1.0));
-                rt.FillGeometry(&geo, &b, None);
-                if self.floating() {
-                    b.SetColor(&hex(0xffffff, 0.09));
-                    rt.DrawGeometry(&geo, &b, 1.0 / self.k, None);
-                }
+        let tuck = clamp01(self.tuck.value);
+        let shape = if row_only { None } else { self.shape(gfx, r, t) };
+        if let Some(geo) = &shape {
+            b.SetColor(&hex(0x000000, 1.0));
+            rt.FillGeometry(geo, &b, None);
+            if tuck == 0.0 {
+                self.draw_outline(rt, &b, geo);
             }
+        }
+        // Tucking lays black over the content. Fading the content itself would
+        // show the record through the cover.
+        let dark = clamp01(tuck * 2.5);
+        self.draw_content(rt, gfx, cfg, &b, r, t, dark, row_only);
+        let Some(geo) = shape.filter(|_| tuck > 0.0) else { return };
+        b.SetColor(&hex(0x000000, dark));
+        rt.FillGeometry(&geo, &b, None);
+        if tuck > 0.3 {
+            let a = clamp01((tuck - 0.3) / 0.35) * clamp01(self.presence.value);
+            self.draw_strip(rt, &b, r, a);
+        }
+        self.draw_outline(rt, &b, &geo);
+    }
+
+    /// Away from the screen's edges a faint line keeps it apart from dark windows.
+    unsafe fn draw_outline(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, geo: &ID2D1Geometry) {
+        if self.floating() {
+            b.SetColor(&hex(0xffffff, 0.09));
+            rt.DrawGeometry(geo, b, 1.0 / self.k, None);
+        }
+    }
+
+    /// The strip: the song's progress as a thin line, dotted where it's still
+    /// to come. All in pixels, so nothing is blurred.
+    unsafe fn draw_strip(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, a: f32) {
+        let (k, m) = (self.k, strip::marks(self.k));
+        let (x0, x1) = (r.left * k + m.pad as f32, r.right * k - m.pad as f32);
+        let cy = (r.top + r.bottom) / 2.0 * k;
+        rt.SetTransform(&windows_numerics::Matrix3x2 { M31: -self.org.0, M32: -self.org.1, ..identity() });
+        // Grey when paused, like the rest of the notch.
+        let (play, accent, grey) = (clamp01(self.play.value), self.accent(), hex(GREY, 1.0));
+        let grey = [grey.r, grey.g, grey.b];
+        let color: [f32; 3] = std::array::from_fn(|i| lerp(grey[i], accent[i], play));
+        let bar = |x: f32, w: f32, h: i32| {
+            let round = (h as f32 / 2.0).min(k).min(w / 2.0);
+            rt.FillRoundedRectangle(&rr(rect(x, cy - h as f32 / 2.0, w, h as f32), round), b);
+        };
+        let head = self.strip_line(x1 - x0).map(|head| x0 + head as f32);
+        let (from, dots) = match head {
+            Some(px) => (px + 3.0 * k, hex(GREY, a * 0.9)),
+            None => (x0 - 1.0, rgb(color, a * lerp(0.9, 1.0, play))),
+        };
+        b.SetColor(&dots);
+        let mut x = x1 - m.nudge;
+        while x > from {
+            rt.FillEllipse(&D2D1_ELLIPSE { point: v2(x, cy), radiusX: 0.9 * k, radiusY: 0.9 * k }, b);
+            x -= m.pitch as f32;
+        }
+        if let Some(px) = head {
+            b.SetColor(&rgb(color, a));
+            bar(x0, (px - x0).max(m.line as f32), m.line);
+            b.SetColor(&hex(PAPER, a));
+            bar(px - (m.head.0 / 2) as f32, m.head.0 as f32, m.head.1);
+        }
+        rt.SetTransform(&self.xf());
+    }
+
+    /// Everything on the bar and the player. `dark` is how much black goes over it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_content(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        cfg: &Config,
+        b: &ID2D1SolidColorBrush,
+        r: D2D_RECT_F,
+        t: f32,
+        dark: f32,
+        row_only: bool,
+    ) {
+        let Some(f) = self.fonts.clone() else { return };
+        let pres = clamp01(self.presence.value);
+        if !row_only {
             self.buttons.clear();
             self.cover_hit = None;
             self.timeline_hit = None;
             self.mark = None;
         }
-        if pres <= 0.01 && self.lay.title.is_none() {
+        if dark >= 1.0 || (pres <= 0.01 && self.lay.title.is_none()) {
             return;
         }
 
@@ -1586,7 +1933,7 @@ impl Notch {
             let cy = (r.top + r.bottom) / 2.0;
             let hx = if sw > 0.0 { r.left + 10.0 } else { r.right - 30.0 };
             b.SetColor(&hex(0xffffff, pres * hint));
-            self.draw_icon(rt, gfx, &b, cmd, rect(hx, cy - 10.0, 20.0, 20.0));
+            self.draw_icon(rt, gfx, b, cmd, rect(hx, cy - 10.0, 20.0, 20.0));
             rt.PushAxisAlignedClip(
                 &D2D_RECT_F { left: r.left + 6.0, right: r.right - 6.0, ..r },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1621,14 +1968,14 @@ impl Notch {
         if rec > 0.002 && out >= 1.0 && !row_only {
             let c = v2((cover_r.left + cover_r.right) / 2.0 + out, (cover_r.top + cover_r.bottom) / 2.0);
             let label = self.label_color();
-            self.draw_record(rt, gfx, &b, c, cs * 0.47, label, pres * clamp01(rec * 3.0));
+            self.draw_record(rt, gfx, b, c, cs * 0.47, label, pres * clamp01(rec * 3.0));
             let small = self.picture().px.is_some() && self.picture().arrival == Arrival::Crossfade;
             let edge = cover_r.right - if small { cs * (1.0 - cover_size) / 2.0 } else { 0.0 };
             self.mark = Some(Mark {
                 c: v2(c.X + self.cur_dx, c.Y),
                 r: cs * 0.47,
                 edge: edge + self.cur_dx,
-                alpha: pres * clamp01(rec * 3.0),
+                alpha: pres * clamp01(rec * 3.0) * (1.0 - dark),
                 color: if luminance(label) > 0.6 { INK } else { PAPER },
                 area: RECT::default(),
                 under: Vec::new(),
@@ -1647,19 +1994,19 @@ impl Notch {
                 continue;
             }
             let Some(cover) = &p.bmp else {
-                self.draw_note(rt, gfx, &b, &f.glyph, cover_r, radius, a);
+                self.draw_note(rt, gfx, b, &f.glyph, cover_r, radius, a);
                 continue;
             };
             let (cx, cy) = ((cover_r.left + cover_r.right) / 2.0, (cover_r.top + cover_r.bottom) / 2.0);
             let rr_ = rect(cx - cs * sc / 2.0, cy - cs * sc / 2.0, cs * sc, cs * sc);
             draw_bitmap_rounded(rt, cover, rr_, radius * sc, a);
             if p.dark_edge {
-                self.draw_edge(rt, &b, rr_, radius * sc, a);
+                self.draw_edge(rt, b, rr_, radius * sc, a);
             }
         }
         let arrow = self.arrow.value(self.now) * pres;
         if arrow > 0.0 && !row_only {
-            self.draw_arrow(rt, gfx, &b, v2(cover_r.right - 16.0, cover_r.top + 16.0), arrow);
+            self.draw_arrow(rt, gfx, b, v2(cover_r.right - 16.0, cover_r.top + 16.0), arrow);
         }
 
         let right = r.right - lerp(14.0, 18.0, t);
@@ -1682,30 +2029,30 @@ impl Notch {
         if a_row > 0.002 {
             if vz < 0.999 {
                 let lift = if reduced() { 0.0 } else { vz * 10.0 + d * 10.0 };
-                self.draw_eq_end(rt, gfx, &b, a_row * (1.0 - vz));
+                self.draw_eq_end(rt, gfx, b, a_row * (1.0 - vz));
                 let text_r = D2D_RECT_F { left: tx, top: crow.top, right: right - eq_w - 10.0, bottom: crow.bottom };
                 self.text_rect = text_r;
                 // The strip a scrolling-title frame repaints: always solid black pill.
                 self.text_band =
                     D2D_RECT_F { left: tx - 1.0, top: cyc - 11.0, right: self.eq_rect.right + 1.0, bottom: cyc + 11.0 };
-                self.draw_marquee(rt, &b, text_r, a_row * (1.0 - vz), ch, lift);
+                self.draw_marquee(rt, b, text_r, a_row * (1.0 - vz), ch, lift);
             }
             if vz > 0.001 {
-                self.draw_viz(rt, gfx, &b, self.viz_rect, a_row, vz);
+                self.draw_viz(rt, gfx, b, self.viz_rect, a_row, vz);
                 let sp = self.speaker.value(self.now);
                 if sp > 0.0 {
                     self.hide_viz_end(rt, crow, sp);
-                    self.draw_speaker_hint(rt, gfx, &b, a_row * vz * sp);
+                    self.draw_speaker_hint(rt, gfx, b, a_row * vz * sp);
                 }
             }
         }
         if d > 0.002 {
-            self.draw_hover_bar(rt, gfx, &b, crow, tx, right, d, a_col);
+            self.draw_hover_bar(rt, gfx, b, crow, tx, right, d, a_col);
         }
 
         if hud > 0.002 && t < 0.5 {
             let area = D2D_RECT_F { left: tx, top: crow.top, right, bottom: crow.bottom };
-            self.draw_hud(rt, gfx, &b, area, clamp01(1.0 - t * 2.2) * pres * hud);
+            self.draw_hud(rt, gfx, b, area, clamp01(1.0 - t * 2.2) * pres * hud);
         }
 
         // --- expanded: title, artist, controls, timeline
@@ -1713,7 +2060,7 @@ impl Notch {
         if a_exp > 0.002 {
             let slide = (1.0 - a_exp) * 6.0;
             if !row_only {
-                self.draw_player(rt, gfx, &b, r, cover_r, (tx, right), a_exp, hud);
+                self.draw_player(rt, gfx, b, r, cover_r, (tx, right), a_exp, hud);
             }
 
             // timeline row
@@ -1725,8 +2072,8 @@ impl Notch {
             if let Some(on) = self.track.shuffle {
                 if !row_only {
                     let br = rect(row_l - 3.0, cy - 11.0, 22.0, 22.0);
-                    self.button_glow(rt, &b, Cmd::Shuffle, br, a_exp);
-                    self.draw_shuffle(rt, gfx, &b, br, on, a_exp);
+                    self.button_glow(rt, b, Cmd::Shuffle, br, a_exp);
+                    self.draw_shuffle(rt, gfx, b, br, on, a_exp);
                     self.buttons.push((Cmd::Shuffle, br));
                 }
                 row_l += 26.0;
@@ -1734,8 +2081,8 @@ impl Notch {
             if let Some(mode) = self.track.repeat {
                 if !row_only {
                     let br = rect(row_r - 19.0, cy - 11.0, 22.0, 22.0);
-                    self.button_glow(rt, &b, Cmd::Repeat, br, a_exp);
-                    self.draw_repeat(rt, gfx, &b, br, mode, a_exp);
+                    self.button_glow(rt, b, Cmd::Repeat, br, a_exp);
+                    self.draw_repeat(rt, gfx, b, br, mode, a_exp);
                     self.buttons.push((Cmd::Repeat, br));
                 }
                 row_r -= 26.0;
@@ -1745,10 +2092,10 @@ impl Notch {
                 let pos = if self.scrubbing { self.scrub_frac as f64 * self.track.dur } else { self.track.position() };
                 b.SetColor(&hex(GREY, a_exp));
                 if let Some(l) = gfx.layout(&fmt_time(pos), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 if let Some(l) = gfx.layout(&fmt_time(self.track.dur), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(row_r - l.w, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_r - l.w, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 // Everything in this row that moves by itself, hills included.
                 self.row_rect = D2D_RECT_F { left: row_l, top: cy - 28.0, right: row_r, bottom: cy + 14.0 };
@@ -1759,23 +2106,23 @@ impl Notch {
                     self.timeline_hit = Some((hit, x0, x1));
                 }
                 match cfg.timeline {
-                    1 => self.draw_hills(rt, gfx, &b, x0, x1, cy, frac, a_exp),
+                    1 => self.draw_hills(rt, gfx, b, x0, x1, cy, frac, a_exp),
                     2 => {
                         let bh = 4.0;
                         b.SetColor(&hex(PAPER, a_exp * 0.16));
-                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, x1 - x0, bh), bh / 2.0), &b);
+                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, x1 - x0, bh), bh / 2.0), b);
                         let fw = ((x1 - x0) * frac).max(bh);
                         b.SetColor(&rgb(self.accent(), a_exp));
-                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, fw, bh), bh / 2.0), &b);
+                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, fw, bh), bh / 2.0), b);
                     }
-                    _ => self.draw_writing(rt, &b, x0, x1, cy, frac, a_exp),
+                    _ => self.draw_writing(rt, b, x0, x1, cy, frac, a_exp),
                 }
             } else {
                 self.row_rect = D2D_RECT_F::default();
                 let s = if self.track.playing { "Playing" } else { "Paused" };
                 if let Some(l) = gfx.layout(s, &f.small, 120.0, 20.0) {
                     b.SetColor(&hex(GREY, a_exp));
-                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
         }
@@ -2782,6 +3129,9 @@ impl Notch {
     }
 
     fn set_hover(&mut self, want: bool) {
+        if want && self.awake {
+            return; // it opens a moment later by itself
+        }
         if want == self.hover {
             self.hover_pending = None;
         } else if self.hover_pending.map(|p| p.0) != Some(want) {
@@ -2791,6 +3141,9 @@ impl Notch {
     }
 
     pub fn mouse_move(&mut self, x: i32, y: i32, cfg: &Config) {
+        if self.tucked {
+            return; // on its way here when the notch let go of the mouse
+        }
         let (lx, ly) = self.logical(x, y);
         self.mouse = Some((lx, ly));
         if !self.tracking {
@@ -2821,19 +3174,24 @@ impl Notch {
     }
 
     pub fn mouse_leave(&mut self) {
+        if self.tucked {
+            return;
+        }
         self.tracking = false;
         self.mouse = None;
         self.in_eq = false;
         if !self.dragging && !self.scrubbing {
             self.set_hover(false);
         }
+        let now = Instant::now();
+        self.stay_until = Some(now + LEAVE);
+        self.arm_tuck(now);
         self.kick();
     }
 
     /// Screen position of the collapsed pill's top-left corner for a config.
     fn collapsed_origin(&self, cfg: &Config) -> (f32, f32) {
-        let mon = self.monitor(cfg);
-        let r = mon.rect;
+        let r = self.mon_rect; // asking Windows again would be slow
         let cw = COLLAPSED.0 * self.k;
         let x = match cfg.anchor {
             0 => (r.left + cfg.x_off) as f32,
@@ -3642,6 +4000,228 @@ mod tests {
                 n.render(&gfx, &cfg);
                 assert!(partial == pixels(&n), "timeline {timeline} at {scale}%, step {step}");
                 assert!(partial != start);
+            }
+        }
+    }
+
+    /// A demo song on a real window that nobody sees: it is far off the screen.
+    fn off_screen(gfx: &Gfx, cfg: &Config) -> Notch {
+        let hwnd = unsafe {
+            let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            CreateWindowExW(style, w!("Static"), w!(""), WS_POPUP, -30000, -30000, 1, 1, None, None, None, None)
+        };
+        let mut n = Notch::new(hwnd.unwrap());
+        let r = RECT { left: -30000, top: -30000, right: -28080, bottom: -28920 };
+        n.stage = Some(Mon { name: String::new(), rect: r, work: r, primary: true, dpi: 96 });
+        n.reposition(cfg);
+        n.play_demo(gfx, cfg, 0);
+        n.skip_name_intro();
+        n.update_targets(cfg);
+        n.springs().into_iter().for_each(|s| s.snap());
+        n.swap = Change::new();
+        n.render(gfx, cfg);
+        n
+    }
+
+    /// Lets time pass with the pointer at a point of the screen.
+    fn wait(n: &mut Notch, gfx: &Gfx, cfg: &Config, ms: u128, at: (i32, i32)) {
+        let start = Instant::now();
+        while start.elapsed().as_millis() < ms {
+            n.tuck_timer(Some(tuck::Pointer { x: at.0, y: at.1, pressed: false }), cfg);
+            n.tick(gfx, cfg);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    fn lets_clicks_through(n: &Notch) -> bool {
+        unsafe { GetWindowLongPtrW(n.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 }
+    }
+
+    const AWAY: (i32, i32) = (-29900, -29000);
+
+    #[test]
+    fn every_way_out_takes_the_mouse_back() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config::default();
+        type Out = fn(&mut Notch, &Gfx, &Config);
+        let ways: [(&str, Out); 5] = [
+            ("the window is restored", |n, _, c| n.windows_changed(false, c)),
+            ("the setting, or a snap to another place", |n, _, c| n.untuck(c)),
+            ("hiding", |n, _, c| {
+                n.hidden = true;
+                n.untuck(c);
+                n.sync_shown();
+            }),
+            ("full screen", |n, g, c| {
+                n.untuck(c);
+                n.set_suppressed(true, g, c);
+            }),
+            ("a volume message", |n, _, c| {
+                n.show_hud(Hud::Volume(0.5));
+                n.update_targets(c);
+            }),
+        ];
+        for (name, out) in ways {
+            let mut n = off_screen(&gfx, &cfg);
+            assert!(!lets_clicks_through(&n));
+            n.start_tuck(true, &cfg);
+            assert!(n.tucked && lets_clicks_through(&n), "{name}");
+            // Halfway there, and once it's there.
+            for ms in [40, 500] {
+                wait(&mut n, &gfx, &cfg, ms, AWAY);
+                out(&mut n, &gfx, &cfg);
+                assert!(!n.tucked && !lets_clicks_through(&n), "{name}");
+                (n.hidden, n.hud_until) = (false, None);
+                n.set_suppressed(false, &gfx, &cfg);
+                n.start_tuck(true, &cfg);
+                assert!(lets_clicks_through(&n), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn rests_wakes_opens_and_goes_straight_back() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        // At the top edge, and off it with the pointer just above the strip.
+        for (y_off, y) in [(0, 2), (200, 200)] {
+            let cfg = Config { y_off, ..Default::default() };
+            let mut n = off_screen(&gfx, &cfg);
+            n.start_tuck(true, &cfg);
+            wait(&mut n, &gfx, &cfg, 900, AWAY);
+            assert!(n.tucked && n.tuck.value == 1.0 && n.rest.is_some());
+            let on = (-29040, -30000 + y);
+            wait(&mut n, &gfx, &cfg, 150, on);
+            assert!(n.tucked); // not yet
+            wait(&mut n, &gfx, &cfg, 250, on);
+            assert!(!n.tucked && n.awake && n.expand.target == 0.0 && n.w.target == COLLAPSED.0);
+            wait(&mut n, &gfx, &cfg, 400, on);
+            assert!(!n.awake && n.hover && n.expand.target == 1.0, "y {y_off}");
+            wait(&mut n, &gfx, &cfg, 600, on);
+            assert!(n.expand.target == 1.0); // and stays
+            n.mouse_leave();
+            wait(&mut n, &gfx, &cfg, 250, AWAY);
+            assert!(!n.tucked && n.expand.target == 1.0);
+            let mut widths = Vec::new();
+            for _ in 0..12 {
+                wait(&mut n, &gfx, &cfg, 15, AWAY);
+                widths.push(n.w.target);
+            }
+            assert!(n.tucked && !widths.contains(&COLLAPSED.0), "{widths:?}"); // not via the bar
+        }
+    }
+
+    #[test]
+    fn a_song_on_the_strip_does_not_open_the_player() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config::default();
+        let mut n = off_screen(&gfx, &cfg);
+        n.start_tuck(true, &cfg);
+        wait(&mut n, &gfx, &cfg, 600, AWAY);
+        n.play_demo(&gfx, &cfg, 1);
+        assert!(n.tucked && n.peek_until.is_none() && n.swap.back(Instant::now()).is_some());
+        wait(&mut n, &gfx, &cfg, 450, AWAY);
+        assert!(n.tucked && n.expand.value == 0.0);
+        // At rest it waits for the playhead, and draws nothing until then.
+        assert!(n.timer_ms >= 250 && !n.swap.moving(), "{}", n.timer_ms);
+        let before = pixels(&n);
+        n.strip_head = Some(n.strip_line(n.strip_room()));
+        unsafe { std::ptr::write_bytes(n.bits, 7, (n.dib_w * n.dib_h * 4) as usize) };
+        n.kick();
+        n.tick(&gfx, &cfg);
+        assert!(pixels(&n).iter().all(|v| *v == 7));
+        n.track.pos += 10.0;
+        n.tick(&gfx, &cfg);
+        assert!(pixels(&n) != before && pixels(&n).iter().any(|v| *v != 7));
+        // The music stops: nothing is left, and it comes back as a strip.
+        n.on_media(&gfx, &cfg, Track::default());
+        wait(&mut n, &gfx, &cfg, 900, AWAY);
+        assert!(!n.is_shown() && n.rest.is_none());
+        n.play_demo(&gfx, &cfg, 2);
+        assert!(n.tucked && n.tuck.value == 1.0 && n.h.value == STRIP.1 && n.peek_until.is_none());
+        n.tick(&gfx, &cfg);
+        assert!(n.is_shown());
+    }
+
+    #[test]
+    fn tucks_also_when_a_check_comes_just_before_the_timer() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config::default();
+        let mut n = off_screen(&gfx, &cfg);
+        n.windows_changed(true, &cfg);
+        assert!(!n.tucked && (500..=601).contains(&n.tuck_ms));
+        std::thread::sleep(std::time::Duration::from_millis(610));
+        n.windows_changed(true, &cfg);
+        assert!(n.tucked);
+    }
+
+    #[test]
+    fn never_tucks_while_in_use() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config::default();
+        type Use = fn(&mut Notch, &Config);
+        let uses: [(&str, Use, Use); 5] = [
+            ("hover", |n, _| n.hover = true, |n, _| n.hover = false),
+            ("pointer on the equalizer", |n, _| n.mouse = Some((360.0, 19.0)), |n, _| n.mouse = None),
+            ("button held", |n, c| n.lbutton_down(200, 19, c), |n, c| _ = n.lbutton_up(200, 19, c)),
+            ("scrubbing", |n, _| n.scrubbing = true, |n, _| n.scrubbing = false),
+            ("message", |n, _| n.show_hud(Hud::Mute(true)), |n, _| n.hud_until = None),
+        ];
+        for (name, start, end) in uses {
+            let mut n = off_screen(&gfx, &cfg);
+            start(&mut n, &cfg);
+            n.start_tuck(true, &cfg);
+            assert!(!n.tucked, "{name}");
+            end(&mut n, &cfg);
+            n.update_targets(&cfg);
+            assert!(n.tucked, "{name}");
+        }
+    }
+
+    /// Whole pixels, and the same edges of the screen, at any scale and place.
+    #[test]
+    fn the_strip_is_sharp_everywhere() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        for dpi in [96, 120, 144, 168, 192] {
+            for scale in [70, 100, 115, 160] {
+                for anchor in 0..3 {
+                    for y_off in [0, 200, 800, 100_000] {
+                        let cfg = Config { anchor, scale, y_off, ..Default::default() };
+                        let mut n = Notch::new(HWND::default());
+                        n.stage = Some(Mon { name: String::new(), rect: r, work: r, primary: true, dpi });
+                        n.reposition(&cfg);
+                        n.play_demo(&gfx, &cfg, 0);
+                        n.start_tuck(true, &cfg);
+                        n.springs().into_iter().for_each(|s| s.snap());
+                        n.render(&gfx, &cfg);
+                        let (s, px, w) = (n.strip_rect(&cfg), pixels(&n), n.dib_w);
+                        let alpha = |x: i32, y: i32| px[((y * w + x) * 4 + 3) as usize];
+                        let name = format!("{dpi} dpi, {scale}%, anchor {anchor}, y {y_off}");
+                        let mid = (s.left + s.right) / 2;
+                        for y in 0..n.dib_h {
+                            let a = alpha(mid, y);
+                            let on = (s.top..s.bottom).contains(&y);
+                            // Off the edge there's a faint line around it.
+                            assert!(
+                                if on { a >= 254 } else { a <= if n.floating() { 24 } else { 1 } },
+                                "{name}: {y} {a}"
+                            );
+                        }
+                        let top = (n.pos.1 + s.top, n.pos.1 + s.bottom);
+                        assert!(
+                            (y_off == 0) == (top.0 == 0) && (y_off == 100_000) == (top.1 == 1080),
+                            "{name} {top:?}"
+                        );
+                        let x = (n.pos.0 + s.left, n.pos.0 + s.right);
+                        assert!((anchor == 0) == (x.0 == 0) && (anchor == 2) == (x.1 == 1920), "{name} {x:?}");
+                    }
+                }
             }
         }
     }

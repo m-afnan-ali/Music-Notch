@@ -17,6 +17,7 @@ mod panel;
 #[cfg(feature = "dev")]
 mod record;
 mod settings;
+mod strip;
 mod tour;
 mod tuck;
 mod volume;
@@ -57,10 +58,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_FOREGROUND: u32 = WM_APP + 3;
+/// A window moved, appeared or went away (see `tuck::Watch`).
+const WM_APP_WINDOWS: u32 = WM_APP + 5;
 const T_TOPMOST: usize = 2;
 const T_SNAPSHOT: usize = 4;
 /// Quick re-checks after the active window changes (games go fullscreen a moment later).
 const T_FSCHECK: usize = 5;
+/// One-shot: windows changed a moment ago, look at what's under the notch now.
+const T_WINDOWS: usize = 7;
 
 struct App {
     cfg: Config,
@@ -76,6 +81,8 @@ struct App {
     snapshot: Option<String>,
     volume: Volume,
     fs_checks: u32,
+    /// Watches the windows under the notch while it could tuck.
+    watch: Option<tuck::Watch>,
     /// Games Windows has recognized (exe paths), refreshed every few minutes.
     games: std::collections::HashSet<String>,
     games_at: Option<std::time::Instant>,
@@ -223,6 +230,7 @@ fn main() {
                 snapshot,
                 volume: Volume::new(),
                 fs_checks: 0,
+                watch: None,
                 games: Default::default(),
                 games_at: None,
                 last_app: None,
@@ -232,7 +240,8 @@ fn main() {
         });
         with_app(|a| {
             if a.snapshot.is_none() {
-                tray(a, NIM_ADD)
+                tray(a, NIM_ADD);
+                watch_windows(a, a.notch.is_suppressed(), false);
             }
         });
         if std::env::args().any(|a| a == "--settings") {
@@ -422,6 +431,7 @@ fn apply(a: &mut App, act: Action) {
                 5 => a.cfg.scroll_volume ^= true,
                 6 => a.cfg.hide_fullscreen ^= true,
                 7 => a.cfg.peek_on_change ^= true,
+                10 => a.cfg.tuck ^= true,
                 9 => {
                     a.cfg.toggle_only_my_apps();
                     follow(a);
@@ -500,7 +510,43 @@ fn check_fullscreen(a: &mut App) {
             }
         }
     }
+    // First, so it comes back as a strip if that's what it will be.
+    watch_windows(a, on, a.notch.track.active);
     a.notch.set_suppressed(on, &a.gfx, &a.cfg);
+}
+
+/// Starts or stops watching the windows under the notch. Stopping always
+/// brings back the bar, which also takes the mouse again.
+fn watch_windows(a: &mut App, suppressed: bool, active: bool) {
+    let away = a.notch.hidden || suppressed || a.snapshot.is_some();
+    let want = tuck::wanted(&a.cfg, away, active, a.notch.is_shown());
+    if want == a.watch.is_some() {
+        return;
+    }
+    a.watch = None; // unhooks
+    if want {
+        a.watch = Some(tuck::Watch::new(a.notch.hwnd, WM_APP_WINDOWS));
+        let covered = look_under(a);
+        a.notch.start_tuck(covered, &a.cfg);
+    } else {
+        unsafe {
+            let _ = KillTimer(Some(a.notch.hwnd), T_WINDOWS);
+        }
+        a.notch.untuck(&a.cfg);
+    }
+}
+
+/// Whether the window under the notch is maximized.
+fn look_under(a: &mut App) -> bool {
+    let (bar, monitor) = a.notch.bar_on_screen(&a.cfg);
+    a.watch.as_mut().is_some_and(|w| w.check(&bar, &monitor))
+}
+
+/// Windows or the notch moved: look again once they have settled.
+fn look_soon(hwnd: HWND) {
+    unsafe {
+        SetTimer(Some(hwnd), T_WINDOWS, tuck::SETTLE_MS, None);
+    }
 }
 
 fn toggle_hidden(a: &mut App) {
@@ -534,6 +580,10 @@ fn pick_player(a: &mut App, app: Option<String>) {
 
 fn refresh_notch(a: &mut App) {
     a.notch.reposition(&a.cfg);
+    watch_windows(a, a.notch.is_suppressed(), a.notch.track.active);
+    if a.watch.is_some() {
+        look_soon(a.notch.hwnd);
+    }
     a.notch.update_targets(&a.cfg);
     a.notch.render(&a.gfx, &a.cfg);
     if let Some(s) = &a.settings {
@@ -730,6 +780,14 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         a.notch.restack_glow();
                     }
                 }
+                notch::T_TUCK => a.notch.tuck_timer(tuck::pointer(), &a.cfg),
+                T_WINDOWS => {
+                    let _ = KillTimer(Some(hwnd), T_WINDOWS);
+                    if a.watch.is_some() {
+                        let covered = look_under(a);
+                        a.notch.windows_changed(covered, &a.cfg);
+                    }
+                }
                 #[cfg(feature = "dev")]
                 T_SNAPSHOT => snapshot(a),
                 T_FSCHECK => {
@@ -768,10 +826,17 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     a.last_app = Some(path);
                 }
                 check_fullscreen(a);
+                if a.watch.is_some() {
+                    look_soon(hwnd);
+                }
                 // Re-check every 250 ms for 3 s while the new window settles.
                 a.fs_checks = 12;
                 SetTimer(Some(hwnd), T_FSCHECK, 250, None);
             });
+            return LRESULT(0);
+        }
+        WM_APP_WINDOWS => {
+            look_soon(hwnd);
             return LRESULT(0);
         }
         WM_APP_MEDIA => {
@@ -784,6 +849,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         s.ui.invalidate();
                     }
                 }
+                watch_windows(a, a.notch.is_suppressed(), t.active);
                 a.notch.on_media(&a.gfx, &a.cfg, t);
             });
             if done.is_none() {
@@ -1242,9 +1308,9 @@ fn snapshot(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
-/// `--snapshot <dir> --bench [0-2]`: plays a demo song in the open player for
-/// 15 s (with that timeline style) and writes how much CPU it took. The notch
-/// sits beside the screen, so it neither covers anything nor meets the mouse.
+/// `--snapshot <dir> --bench [0-2 | closed | tucked]`: plays a demo song in the
+/// open player (with that timeline style), on the closed bar or on the strip for
+/// 15 s, and writes how much CPU it took. The notch sits beside the screen, so it neither covers anything nor meets the mouse.
 #[cfg(feature = "dev")]
 fn bench(a: &mut App, dir: &str) {
     use std::time::{Duration, Instant};
@@ -1256,29 +1322,41 @@ fn bench(a: &mut App, dir: &str) {
         let ticks = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
         (ticks(&t[2]) + ticks(&t[3])) / 1e4
     };
-    let timeline = std::env::args().next_back().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let what = std::env::args().next_back().unwrap_or_default();
+    let timeline = what.parse().unwrap_or(0);
     a.cfg = Config { x_off: -9000, timeline, ..Default::default() };
     a.notch.reposition(&a.cfg);
     a.notch.demo(&a.gfx, &a.cfg);
     a.notch.skip_name_intro();
-    a.notch.force_hover = Some(true);
+    a.notch.force_hover = Some(!matches!(what.as_str(), "closed" | "tucked"));
+    if what == "tucked" {
+        a.notch.start_tuck(true, &a.cfg);
+        a.watch = Some(tuck::Watch::new(a.notch.hwnd, WM_APP_WINDOWS));
+        look_under(a);
+    }
     a.notch.update_targets(&a.cfg);
-    let mut run = |secs| {
+    let run = |a: &mut App, secs| {
         let (end, mut frames) = (Instant::now() + Duration::from_secs(secs), 0);
         let mut msg = MSG::default();
         while Instant::now() < end && unsafe { GetMessageW(&mut msg, Some(a.notch.hwnd), 0, 0) }.as_bool() {
             match msg.message {
                 notch::WM_APP_FRAME => a.notch.on_frame(&a.gfx, &a.cfg),
                 WM_TIMER if msg.wParam.0 == notch::T_ANIM => a.notch.tick(&a.gfx, &a.cfg),
+                WM_TIMER if msg.wParam.0 == notch::T_TUCK => a.notch.tuck_timer(tuck::pointer(), &a.cfg),
+                WM_APP_WINDOWS => look_soon(a.notch.hwnd),
+                WM_TIMER if msg.wParam.0 == T_WINDOWS => {
+                    let _ = unsafe { KillTimer(Some(a.notch.hwnd), T_WINDOWS) };
+                    look_under(a);
+                }
                 _ => continue,
             }
             frames += 1;
         }
         frames
     };
-    run(3); // opening, colors and memory settle first
+    run(a, 3); // opening, colors and memory settle first
     let (before, at) = (cpu_ms(), Instant::now());
-    let frames = run(15);
+    let frames = run(a, 15);
     let secs = at.elapsed().as_secs_f64();
     let line = format!("{:.2}% of one core, {:.1} fps", (cpu_ms() - before) / secs / 10.0, frames as f64 / secs);
     let _ = std::fs::write(format!("{dir}\\bench.txt"), line);
