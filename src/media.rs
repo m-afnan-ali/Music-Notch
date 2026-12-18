@@ -23,6 +23,11 @@ use windows::{
     Win32::UI::WindowsAndMessaging::PostMessageW,
 };
 
+use crate::{
+    config::MAX_APPS,
+    cover::{Cover, CoverRules},
+};
+
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
@@ -37,11 +42,7 @@ pub struct Track {
     pub dur: f64,
     pub at: Option<Instant>,
     pub key: u64,
-    pub thumb: Option<Arc<Vec<u8>>>,
-    pub thumb_id: u64,
-    /// The player offers the previous song's cover: either the new one is late,
-    /// or both songs share it. Settled after `ART_SETTLE`.
-    pub art_held: bool,
+    pub cover: Cover,
     /// Which app is playing (its AppUserModelID, e.g. "Spotify.exe" or "Chrome").
     pub app: String,
     /// The player lets us jump to a position.
@@ -50,8 +51,10 @@ pub struct Track {
     pub shuffle: Option<bool>,
     /// Repeat mode (0 off, 1 one song, 2 all), or `None` if unsupported.
     pub repeat: Option<u8>,
-    /// Every app currently offering media controls (for switching players).
+    /// The followed apps currently offering media controls (for switching players).
     pub players: Vec<String>,
+    /// Every app currently offering media controls, followed or not.
+    pub apps: Vec<String>,
 }
 
 impl Track {
@@ -87,6 +90,8 @@ enum Msg {
     Seek(f64),
     /// Show this app's media (by app id), or follow Windows' choice (`None`).
     Prefer(Option<String>),
+    /// Only ever show these apps, or any app (`None`).
+    Follow(Option<Vec<String>>),
 }
 
 pub struct Media {
@@ -106,16 +111,23 @@ impl Media {
     pub fn prefer(&self, app: Option<String>) {
         let _ = self.tx.send(Msg::Prefer(app));
     }
+
+    pub fn follow(&self, apps: Option<Vec<String>>) {
+        let _ = self.tx.send(Msg::Follow(apps));
+    }
 }
 
 /// Starts the media thread. `msg` is posted to `hwnd` whenever the track changes.
-pub fn start(hwnd: HWND, msg: u32) -> Media {
+/// `follow`: the only apps to show, or `None` for any app.
+pub fn start(hwnd: HWND, msg: u32, follow: Option<Vec<String>>) -> Media {
     let shared = Arc::new(Mutex::new(Track::default()));
     let (tx, rx) = mpsc::channel();
     let raw = hwnd.0 as isize;
     let (s2, tx2) = (shared.clone(), tx.clone());
-    let _ =
-        thread::Builder::new().name("media".into()).stack_size(512 * 1024).spawn(move || worker(raw, msg, s2, tx2, rx));
+    let _ = thread::Builder::new()
+        .name("media".into())
+        .stack_size(512 * 1024)
+        .spawn(move || worker(raw, msg, s2, tx2, rx, Choice { preferred: None, follow }));
     Media { shared, tx }
 }
 
@@ -124,32 +136,47 @@ struct Sub {
     tokens: [i64; 3],
 }
 
-/// How long after a track change we keep re-checking the cover art. Players
-/// (Spotify especially) publish the new title first and the new art later.
-pub const ART_SETTLE: Duration = Duration::from_secs(8);
-
-struct State {
-    last_key: u64,
-    thumb: Option<Arc<Vec<u8>>>,
-    /// Art of the previous track, so a stale copy isn't shown for the new one.
-    prev_thumb: Option<Arc<Vec<u8>>>,
-    thumb_id: u64,
-    changed_at: Instant,
+/// Which app to show.
+struct Choice {
+    /// The player the user picked in the menu.
+    preferred: Option<String>,
+    /// The only apps allowed on the notch, or `None` for any app.
+    follow: Option<Vec<String>>,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self { last_key: 0, thumb: None, prev_thumb: None, thumb_id: 0, changed_at: Instant::now() - ART_SETTLE }
+impl Choice {
+    fn allows(&self, app: &str) -> bool {
+        self.follow.as_ref().is_none_or(|f| f.iter().any(|a| a == app))
+    }
+
+    /// Which of `apps` to show. `current` is Windows' own choice and `shown`
+    /// what the notch has now; `playing` is only asked when it matters.
+    fn pick(
+        &self,
+        apps: &[String],
+        current: Option<&str>,
+        shown: Option<&str>,
+        playing: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let find = |want: Option<&str>| apps.iter().position(|a| Some(a.as_str()) == want && self.allows(a));
+        let allowed = || (0..apps.len()).filter(|&i| self.allows(&apps[i]));
+        // Windows' choice may be an app the notch leaves out. Then: what plays,
+        // what is already shown, or any allowed app, in that order.
+        find(self.preferred.as_deref()).or_else(|| find(current)).or_else(|| {
+            let shown = find(shown);
+            shown.filter(|&i| playing(i)).or_else(|| allowed().find(|&i| playing(i))).or(shown).or(allowed().next())
+        })
     }
 }
 
-impl State {
-    fn settling(&self) -> bool {
-        self.changed_at.elapsed() < ART_SETTLE
-    }
-}
-
-fn worker(raw: isize, msg: u32, shared: Arc<Mutex<Track>>, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>) {
+fn worker(
+    raw: isize,
+    msg: u32,
+    shared: Arc<Mutex<Track>>,
+    tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    mut choice: Choice,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -177,21 +204,26 @@ fn worker(raw: isize, msg: u32, shared: Arc<Mutex<Track>>, tx: mpsc::Sender<Msg>
     let _ = mgr.SessionsChanged(&resub!());
 
     let mut sub: Option<Sub> = None;
-    let mut st = State::default();
-    let mut preferred: Option<String> = None;
-    resubscribe(&mgr, &mut sub, &tx, &preferred);
-    refresh(&mgr, &sub, &mut st, &shared, &notify);
+    let mut st = CoverRules::new(Instant::now());
+    resubscribe(&mgr, &mut sub, &tx, &choice);
+    refresh(&mgr, &sub, &mut st, &choice, &shared, &notify);
 
     loop {
-        // Check back quickly while new cover art may still be on its way.
-        let wait = if st.settling() { Duration::from_millis(700) } else { Duration::from_secs(4) };
+        let wait = st.next_check(Instant::now());
         let mut handle = |m: Msg, sub: &mut Option<Sub>| match m {
             Msg::Cmd(c) => run_cmd(sub, c),
             Msg::Seek(secs) => seek(sub, secs),
-            Msg::Resubscribe => resubscribe(&mgr, sub, &tx, &preferred),
+            Msg::Resubscribe => resubscribe(&mgr, sub, &tx, &choice),
             Msg::Prefer(app) => {
-                preferred = app;
-                resubscribe(&mgr, sub, &tx, &preferred);
+                choice.preferred = app;
+                resubscribe(&mgr, sub, &tx, &choice);
+            }
+            Msg::Follow(apps) => {
+                choice.follow = apps;
+                resubscribe(&mgr, sub, &tx, &choice);
+                if sub.is_none() {
+                    st.clear_now();
+                }
             }
             Msg::Refresh => {}
         };
@@ -204,10 +236,19 @@ fn worker(raw: isize, msg: u32, shared: Arc<Mutex<Track>>, tx: mpsc::Sender<Msg>
                 }
             }
             Ok(m) => handle(m, &mut sub),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Windows only says when its own choice changes, which can be an
+                // app the notch leaves out: look for a better one now and then.
+                if choice.follow.is_some() {
+                    let best = choose(&mgr, &choice, sub.as_ref()).map(|s| app_id(&s));
+                    if best != sub.as_ref().map(|s| app_id(&s.s)) {
+                        resubscribe(&mgr, &mut sub, &tx, &choice);
+                    }
+                }
+            }
             Err(_) => break,
         }
-        refresh(&mgr, &sub, &mut st, &shared, &notify);
+        refresh(&mgr, &sub, &mut st, &choice, &shared, &notify);
     }
 }
 
@@ -244,18 +285,47 @@ fn seek(sub: &Option<Sub>, secs: f64) {
 }
 
 fn app_id(s: &Session) -> String {
-    clean(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default(), MAX_APP_ID)
+    clean_app_id(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default())
 }
 
-fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, preferred: &Option<String>) {
+/// An app id as we keep it. `|` separates ids in the settings file; no real
+/// id has one.
+pub fn clean_app_id(id: &str) -> String {
+    clean(&id.replace('|', ""), MAX_APP_ID)
+}
+
+fn is_playing(s: &Session) -> bool {
+    s.GetPlaybackInfo()
+        .and_then(|i| i.PlaybackStatus())
+        .is_ok_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
+
+/// The session to show: the player the user picked if it's still around,
+/// otherwise Windows' choice, but never an app the user left out.
+fn choose(mgr: &Manager, choice: &Choice, sub: Option<&Sub>) -> Option<Session> {
+    let current = mgr.GetCurrentSession().ok();
+    if choice.follow.is_none() && choice.preferred.is_none() {
+        return current;
+    }
+    let list: Vec<Session> = mgr.GetSessions().map(|l| l.into_iter().collect()).unwrap_or_default();
+    let apps: Vec<String> = list.iter().map(app_id).collect();
+    let (cur, shown) = (current.as_ref().map(app_id), sub.map(|s| app_id(&s.s)));
+    match choice.pick(&apps, cur.as_deref(), shown.as_deref(), |i| is_playing(&list[i])) {
+        // The very session Windows chose, in case its app has several.
+        Some(i) if Some(&apps[i]) == cur.as_ref() => current,
+        Some(i) => list.into_iter().nth(i),
+        None => None,
+    }
+}
+
+fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, choice: &Choice) {
+    let next = choose(mgr, choice, sub.as_ref());
     if let Some(old) = sub.take() {
         let _ = old.s.RemoveMediaPropertiesChanged(old.tokens[0]);
         let _ = old.s.RemovePlaybackInfoChanged(old.tokens[1]);
         let _ = old.s.RemoveTimelinePropertiesChanged(old.tokens[2]);
     }
-    // The player the user picked, if it's still around; otherwise Windows' choice.
-    let picked = preferred.as_ref().and_then(|want| mgr.GetSessions().ok()?.into_iter().find(|s| &app_id(s) == want));
-    let Some(s) = picked.or_else(|| mgr.GetCurrentSession().ok()) else { return };
+    let Some(s) = next else { return };
     macro_rules! handler {
         () => {{
             let tx = tx.clone();
@@ -271,24 +341,40 @@ fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, pre
     *sub = Some(Sub { s, tokens: [t0, t1, t2] });
 }
 
-fn refresh(mgr: &Manager, sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<Track>>, notify: &dyn Fn()) {
-    let mut new = sub.as_ref().and_then(|s| read(&s.s, st)).unwrap_or_default();
-    new.players = mgr
-        .GetSessions()
-        .map(|list| list.into_iter().map(|s| app_id(&s)).filter(|a| !a.is_empty()).take(16).collect())
-        .unwrap_or_default();
+fn refresh(
+    mgr: &Manager,
+    sub: &Option<Sub>,
+    st: &mut CoverRules,
+    choice: &Choice,
+    shared: &Arc<Mutex<Track>>,
+    notify: &dyn Fn(),
+) {
+    let mut new = match sub.as_ref().and_then(|s| read(&s.s, st)) {
+        Some(t) => t,
+        // Possibly just a moment between two songs: leave the last one up.
+        None if !st.nothing(Instant::now()) => return,
+        None => Track::default(),
+    };
+    for app in mgr.GetSessions().into_iter().flatten().map(|s| app_id(&s)).filter(|a| !a.is_empty()) {
+        if new.players.len() < 16 && choice.allows(&app) && !new.players.contains(&app) {
+            new.players.push(app.clone());
+        }
+        if new.apps.len() < MAX_APPS && !new.apps.contains(&app) {
+            new.apps.push(app);
+        }
+    }
     let mut cur = shared.lock().unwrap();
     let changed = cur.active != new.active
         || cur.key != new.key
         || cur.playing != new.playing
-        || cur.thumb_id != new.thumb_id
-        || cur.art_held != new.art_held
+        || !cur.cover.same(&new.cover)
         || (cur.dur - new.dur).abs() > 0.5
         || (cur.position() - new.position()).abs() > 1.5
         || cur.shuffle != new.shuffle
         || cur.repeat != new.repeat
         || cur.can_seek != new.can_seek
-        || cur.players != new.players;
+        || cur.players != new.players
+        || cur.apps != new.apps;
     if changed {
         *cur = new;
         drop(cur);
@@ -296,7 +382,7 @@ fn refresh(mgr: &Manager, sub: &Option<Sub>, st: &mut State, shared: &Arc<Mutex<
     }
 }
 
-fn read(s: &Session, st: &mut State) -> Option<Track> {
+fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     // Everything here comes from whichever app or website is playing, so it is
     // untrusted: clean and cap it before it reaches layout and rendering.
@@ -313,27 +399,9 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
     let mut h = DefaultHasher::new();
     (&app, &title, &artist).hash(&mut h);
     let key = h.finish();
-    if key != st.last_key {
-        st.last_key = key;
-        st.prev_thumb = st.thumb.take().or(st.prev_thumb.take());
-        st.changed_at = Instant::now();
-    }
-    // Right after a change, keep re-reading the art: the first copy is often
-    // still the previous song's. Afterwards, only read it if we have none.
-    let settling = st.settling();
-    let mut art_held = false;
-    if settling || st.thumb.is_none() {
-        if let Some(b) = read_thumb(&props) {
-            let same_as_current = st.thumb.as_ref().is_some_and(|t| **t == b);
-            // Two songs from the same album share art, so a match with the
-            // previous track is only trusted once the settle window is over.
-            let stale = settling && st.prev_thumb.as_ref().is_some_and(|t| **t == b);
-            art_held = stale && st.thumb.is_none();
-            if !same_as_current && !stale {
-                st.thumb_id += 1;
-                st.thumb = Some(Arc::new(b));
-            }
-        }
+    st.song(&app, key, Instant::now());
+    if st.wants_art(Instant::now()) {
+        st.offered(read_thumb(&props), Instant::now());
     }
 
     let info = s.GetPlaybackInfo().ok();
@@ -387,14 +455,13 @@ fn read(s: &Session, st: &mut State) -> Option<Track> {
         dur,
         at: Some(Instant::now()),
         key,
-        thumb_id: if st.thumb.is_some() { st.thumb_id } else { 0 },
-        thumb: st.thumb.clone(),
-        art_held,
+        cover: st.cover(Instant::now()),
         app,
         can_seek: can_seek && dur > 0.0,
         shuffle,
         repeat,
         players: Vec::new(),
+        apps: Vec::new(),
     })
 }
 
@@ -453,7 +520,55 @@ fn read_thumb(props: &GlobalSystemMediaTransportControlsSessionMediaProperties) 
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, clean_app_id, Choice};
+
+    #[test]
+    fn app_ids_survive_the_settings_file() {
+        assert_eq!(clean_app_id("a|b\r\nc.exe"), "abc.exe");
+        // Cleaning twice changes nothing, so a saved id still matches.
+        for id in [" Spotify.exe ", &"x".repeat(5000), "é\u{202E}|=+ y", "Publisher.App_hash!App"] {
+            let once = clean_app_id(id);
+            assert_eq!(clean_app_id(&once), once);
+        }
+    }
+
+    const APPS: [&str; 4] = ["Chrome", "Spotify.exe", "vlc.exe", "msedge"];
+
+    /// What the notch shows, with Windows choosing `current` and `on` playing.
+    fn pick(
+        follow: Option<&[&str]>,
+        preferred: Option<&str>,
+        current: &str,
+        shown: &str,
+        on: &[&str],
+    ) -> Option<&'static str> {
+        let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = Choice { preferred: preferred.map(Into::into), follow: follow.map(own) };
+        c.pick(&own(&APPS), Some(current), Some(shown), |i| on.contains(&APPS[i])).map(|i| APPS[i])
+    }
+
+    #[test]
+    fn follows_windows_by_default() {
+        assert_eq!(pick(None, None, "Chrome", "Spotify.exe", &["Spotify.exe"]), Some("Chrome"));
+        assert_eq!(pick(None, Some("vlc.exe"), "Chrome", "Chrome", &["Chrome"]), Some("vlc.exe"));
+        // The picked player was closed
+        assert_eq!(pick(None, Some("gone.exe"), "Chrome", "Chrome", &[]), Some("Chrome"));
+    }
+
+    #[test]
+    fn apps_left_out_never_take_over() {
+        let music = Some(&["Spotify.exe", "vlc.exe"][..]);
+        assert_eq!(pick(music, None, "Chrome", "Spotify.exe", &["Chrome", "Spotify.exe"]), Some("Spotify.exe"));
+        // Only left-out apps play: the paused music app stays.
+        assert_eq!(pick(music, None, "Chrome", "vlc.exe", &["Chrome", "msedge"]), Some("vlc.exe"));
+        // Another followed app starts while the shown one is paused.
+        assert_eq!(pick(music, None, "Chrome", "vlc.exe", &["Chrome", "Spotify.exe"]), Some("Spotify.exe"));
+        // Picked in the menu before it was turned off
+        assert_eq!(pick(music, Some("Chrome"), "Chrome", "Chrome", &["Chrome"]), Some("Spotify.exe"));
+        // Nothing followed is open, or every app is off.
+        assert_eq!(pick(Some(&["foobar.exe"]), None, "Chrome", "Chrome", &["Chrome"]), None);
+        assert_eq!(pick(Some(&[]), Some("Chrome"), "Chrome", "Chrome", &["Chrome"]), None);
+    }
 
     #[test]
     fn keeps_normal_titles() {

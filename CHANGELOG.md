@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Only show my music apps**: choose which apps the notch follows in Settings → Apps. Apps you leave out never appear on it. Windows sees a browser as one app, so its sites can't be picked one by one. Until you turn this on, every app is followed as before.
+- When a song plays again, the Writing timeline shows its shape ahead in grey. This is kept in memory only and forgotten when the app closes.
+- *Check for updates* in Settings → About opens the latest release in your browser. The app itself still never goes online.
+- Settings tell you when they can't be saved.
+
+### Changed
+- The open player uses much less CPU while a song plays.
+- Nearly black covers have a thin, faint outline, so they no longer disappear into the notch.
+- The volume and mute displays use the same paper white as the rest of the notch.
+
+### Fixed
+- The last song's cover no longer stays for about ten seconds when the next song has none.
+- A short pause between two songs no longer clears the notch.
+- A cover that arrives late fades in over the music note.
+
 ## [2.1.1] - 2026-12-18
 
 ### Fixed

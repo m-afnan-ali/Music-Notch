@@ -43,7 +43,12 @@ const SUB: u32 = 0xa89c8b;
 const ACCENT: u32 = 0xff5a36;
 const DANGER: u32 = 0xff7a72;
 const AUTHOR_CREDIT: &str = "by USRNME";
-pub const AUTHOR_URL: &str = "https://github.com/m-afnan-ali/Music-Notch";
+const AUTHOR_URL: &str = "https://github.com/m-afnan-ali/Music-Notch";
+const UPDATES_URL: &str = "https://github.com/m-afnan-ali/Music-Notch/releases/latest";
+/// The app list: where it starts, its row height and how much of it shows.
+const APPS_Y: f32 = 228.0;
+const APP_ROW: f32 = 48.0;
+const APPS_H: f32 = APP_ROW * 5.5;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sl {
@@ -68,6 +73,9 @@ pub enum Hit {
     Quit,
     Credit,
     Tour,
+    Updates,
+    App(usize),
+    Scroll,
 }
 
 pub enum Action {
@@ -81,12 +89,25 @@ pub enum Action {
     Snap,
     Monitor(i32),
     Quit,
-    OpenAuthor,
+    /// Open one of our own pages in the browser.
+    Open(&'static str),
     Tour,
+    /// Turn an app in the list on or off (by app id).
+    App(String),
+}
+
+/// A row of the app list. Names and icons come from Windows and can be slow,
+/// so each is looked up once, when its row first shows.
+struct AppRow {
+    id: String,
+    name: String,
+    icon: Option<(Vec<u8>, u32)>,
+    bmp: Option<ID2D1Bitmap>,
+    on: Spring,
 }
 
 /// Switch labels and descriptions, by the index `toggle_value` and `main` use.
-const TOGGLES: [(&str, &str); 9] = [
+const TOGGLES: [(&str, &str); 10] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
     ("Glow under the notch", "A faint light in the accent color while music plays"),
@@ -96,11 +117,13 @@ const TOGGLES: [(&str, &str); 9] = [
     ("Hide during games and full screen", "Stays out of the way of full-screen apps"),
     ("Peek on track change", "Briefly shows the title of the new song"),
     ("Start with Windows", "Opens Music Notch when you sign in"),
+    ("Only show my music apps", "Apps you leave out never appear on the notch"),
 ];
 
 /// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 6] = [
     ("General", "\u{E713}"),
+    ("Apps", "\u{E8D6}"),
     ("Appearance", "\u{E790}"),
     ("Position", "\u{E7F4}"),
     ("Controls", "\u{E962}"),
@@ -137,7 +160,11 @@ pub struct SettingsWin {
     seg_view: Spring,
     seg_tl: Spring,
     seg_acc: Spring,
-    tog: [Spring; 9],
+    tog: [Spring; 10],
+    rows: Vec<AppRow>,
+    /// How far the app list is scrolled, and where its bar was grabbed.
+    scroll: f32,
+    grab: Option<f32>,
     timer: bool,
     last: Instant,
     pub startup: bool,
@@ -154,6 +181,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
         5 => cfg.scroll_volume,
         6 => cfg.hide_fullscreen,
         7 => cfg.peek_on_change,
+        9 => cfg.only_my_apps,
         _ => startup,
     }
 }
@@ -161,7 +189,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
 impl SettingsWin {
     fn blank(ui: Panel<Hit>, cfg: &Config) -> Self {
         let startup = crate::config::autostart::enabled();
-        let mut tog = [Spring::new(0.0, 260.0); 9];
+        let mut tog = [Spring::new(0.0, 260.0); 10];
         for (i, t) in tog.iter_mut().enumerate() {
             let v = if toggle_value(cfg, startup, i) { 1.0 } else { 0.0 };
             t.reset(v, v);
@@ -179,6 +207,9 @@ impl SettingsWin {
             seg_tl: Spring::new(cfg.timeline as f32, 260.0),
             seg_acc: Spring::new(if cfg.accent_cover { 1.0 } else { 0.0 }, 260.0),
             tog,
+            rows: Vec::new(),
+            scroll: 0.0,
+            grab: None,
             timer: false,
             last: Instant::now(),
             startup,
@@ -239,7 +270,7 @@ impl SettingsWin {
     pub fn paint(&mut self, gfx: &Gfx, cfg: &Config) {
         let Some((rt, b, fresh)) = self.ui.begin(gfx) else { return };
         if fresh {
-            self.icon = None;
+            self.forget_bitmaps();
         }
         unsafe { self.draw(&rt, &b, gfx, cfg) };
         self.ui.end(&rt);
@@ -255,10 +286,16 @@ impl SettingsWin {
     /// Renders the window into a PNG (screenshot mode).
     #[cfg(feature = "dev")]
     pub fn save_png(&mut self, gfx: &Gfx, cfg: &Config, path: &str) -> Result<()> {
-        self.icon = None;
+        self.forget_bitmaps();
         let r = crate::panel::render_png(gfx, self.ui.k, W, H, path, |rt, b| unsafe { self.draw(rt, b, gfx, cfg) });
-        self.icon = None;
+        self.forget_bitmaps();
         r
+    }
+
+    /// They belong to one render target.
+    fn forget_bitmaps(&mut self) {
+        self.icon = None;
+        self.rows.iter_mut().for_each(|r| r.bmp = None);
     }
 
     fn animating(&self) -> bool {
@@ -268,6 +305,7 @@ impl SettingsWin {
             || !self.seg_tl.settled()
             || !self.seg_acc.settled()
             || self.tog.iter().any(|t| !t.settled())
+            || self.rows.iter().any(|r| !r.on.settled())
     }
 
     pub fn tick(&mut self) {
@@ -279,7 +317,7 @@ impl SettingsWin {
         self.seg_view.step(dt);
         self.seg_tl.step(dt);
         self.seg_acc.step(dt);
-        for t in &mut self.tog {
+        for t in self.tog.iter_mut().chain(self.rows.iter_mut().map(|r| &mut r.on)) {
             t.step(dt);
         }
         if !self.animating() {
@@ -381,18 +419,32 @@ impl SettingsWin {
         self.row_label(rt, gfx, b, row, name, desc, CW - 150.0);
         let on = toggle_value(cfg, self.startup, i);
         self.tog[i].target = if on { 1.0 } else { 0.0 };
-        let t = self.tog[i].value.clamp(0.0, 1.0);
+        self.row_switch(rt, gfx, b, row, Hit::Toggle(i), on, self.tog[i].value);
+        self.ui.hits.push((Hit::Toggle(i), row));
+    }
+
+    /// "On"/"Off" and a switch, `v` of the way to on, at the right of a row.
+    unsafe fn row_switch(
+        &self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        row: D2D_RECT_F,
+        hit: Hit,
+        on: bool,
+        v: f32,
+    ) {
+        let t = v.clamp(0.0, 1.0);
         let cy = (row.top + row.bottom) / 2.0;
         let sw = rect(row.right - 18.0 - 40.0, cy - 10.0, 40.0, 20.0);
         if let Some(small) = self.font(|f| &f.body) {
             let label = if on { "On" } else { "Off" };
             text(rt, gfx, b, &small, label, rect(sw.left - 52.0, cy - 10.0, 42.0, 20.0), SUB, 1.0, TRAIL);
         }
-        let hot = self.ui.hover == Some(Hit::Toggle(i));
+        let hot = self.ui.hover == Some(hit);
         let track = if hot { 0x2e2a25 } else { 0x26221e };
         let knob = if hot { 6.0 } else { 5.5 } + t * 0.5;
-        switch(rt, b, sw, self.tog[i].value, 1.0, track, ACCENT, knob);
-        self.ui.hits.push((Hit::Toggle(i), row));
+        switch(rt, b, sw, v, 1.0, track, ACCENT, knob);
     }
 
     unsafe fn button(
@@ -561,10 +613,134 @@ impl SettingsWin {
         let y0 = 84.0;
         match self.page {
             0 => self.page_general(rt, gfx, b, cfg, y0),
-            1 => self.page_appearance(rt, gfx, b, cfg, y0),
-            2 => self.page_position(rt, gfx, b, cfg, y0),
-            3 => self.page_controls(rt, gfx, b, cfg, y0),
+            1 => self.page_apps(rt, gfx, b, cfg, y0),
+            2 => self.page_appearance(rt, gfx, b, cfg, y0),
+            3 => self.page_position(rt, gfx, b, cfg, y0),
+            4 => self.page_controls(rt, gfx, b, cfg, y0),
             _ => self.page_about(rt, gfx, b, y0),
+        }
+        if cfg.save_failed {
+            let s = "Couldn't save your settings. Changes will be lost when Music Notch closes.";
+            text(rt, gfx, b, &f_body, s, rect(CX + 2.0, H - 40.0, CW, 24.0), DANGER, 1.0, LEAD);
+        }
+    }
+
+    /// Matches the rows to the apps in the settings, keeping what's loaded.
+    fn sync_rows(&mut self, cfg: &Config) {
+        if !self.rows.iter().map(|r| &r.id).eq(cfg.apps.iter().map(|a| &a.id)) {
+            let mut old = std::mem::take(&mut self.rows);
+            for a in &cfg.apps {
+                let known = old.iter().position(|r| r.id == a.id).map(|i| old.swap_remove(i));
+                self.rows.push(known.unwrap_or_else(|| AppRow {
+                    id: a.id.clone(),
+                    name: String::new(),
+                    icon: None,
+                    bmp: None,
+                    on: Spring::new(if a.on { 1.0 } else { 0.0 }, 260.0),
+                }));
+            }
+        }
+        for (r, a) in self.rows.iter_mut().zip(&cfg.apps) {
+            r.on.target = if a.on { 1.0 } else { 0.0 };
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    fn max_scroll(&self) -> f32 {
+        (self.rows.len() as f32 * APP_ROW - APPS_H).max(0.0)
+    }
+
+    /// The scroll bar's handle.
+    fn thumb(&self) -> D2D_RECT_F {
+        let full = self.rows.len() as f32 * APP_ROW;
+        let h = (APPS_H - 12.0) * APPS_H / full.max(APPS_H);
+        let y = APPS_Y + 6.0 + (APPS_H - 12.0 - h) * self.scroll / self.max_scroll().max(1.0);
+        rect(CX + CW - 9.0, y, 4.0, h)
+    }
+
+    unsafe fn page_apps(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, cfg: &Config, y: f32) {
+        self.sync_rows(cfg);
+        let rows = self.card(rt, b, y, &[64.0]);
+        self.switch_row(rt, gfx, b, cfg, 9, rows[0]);
+        let (Some(body), Some(small)) = (self.font(|f| &f.body), self.font(|f| &f.small)) else { return };
+        let note = |s: &str, y: f32| {
+            text(rt, gfx, b, &small, s, rect(CX + 2.0, y, CW - 4.0, 18.0), SUB, 1.0, LEAD);
+        };
+        let any_on = cfg.apps.iter().any(|a| a.on);
+        note(
+            match (cfg.only_my_apps, any_on) {
+                (false, _) => "Right now every app can appear on the notch.",
+                (true, true) => "Apps that play for the first time are added to the list turned off.",
+                (true, false) => "Every app is off, so the notch stays empty.",
+            },
+            rows[0].bottom + 10.0,
+        );
+        if !cfg.only_my_apps {
+            return;
+        }
+        self.heading(rt, gfx, b, "Your apps", APPS_Y - 28.0);
+        if self.rows.is_empty() {
+            let row = self.card(rt, b, APPS_Y, &[64.0])[0];
+            self.row_label(rt, gfx, b, row, "No apps yet", "Play something and it shows up here", CW - 40.0);
+            return;
+        }
+        let h = (self.rows.len() as f32 * APP_ROW).min(APPS_H);
+        let area = self.card(rt, b, APPS_Y, &[h])[0];
+        note("Windows sees a browser as one app, so its sites can't be turned off one by one.", area.bottom + 10.0);
+
+        let long = self.max_scroll() > 0.0;
+        rt.PushAxisAlignedClip(&inset(area, 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+        for i in 0..self.rows.len() {
+            let row = rect(CX, APPS_Y + i as f32 * APP_ROW - self.scroll, CW, APP_ROW);
+            if row.bottom <= area.top || row.top >= area.bottom {
+                continue;
+            }
+            let hit = Hit::App(i);
+            if self.ui.hover == Some(hit) {
+                b.SetColor(&hex(CARD_HOT, 1.0));
+                rt.FillRoundedRectangle(&rr(inset(row, 1.0), 7.0), b);
+            }
+            if i > 0 {
+                b.SetColor(&hex(LINE, 1.0));
+                rt.FillRectangle(&rect(CX + 16.0, row.top, CW - 32.0, 1.0), b);
+            }
+            let k = self.ui.k;
+            let r = &mut self.rows[i];
+            if r.name.is_empty() {
+                r.name = crate::apps::display_name(&r.id);
+                if r.name.trim().is_empty() {
+                    r.name = "Unknown app".into();
+                }
+                r.icon = crate::apps::icon(&r.id, (24.0 * k).round() as u32);
+            }
+            if r.bmp.is_none() {
+                r.bmp = r.icon.as_ref().and_then(|(px, n)| bitmap_from_pixels(rt, px, *n));
+            }
+            let at = rect(row.left + 18.0, row.top + 12.0, 24.0, 24.0);
+            match &r.bmp {
+                Some(bmp) => draw_bitmap_rounded(rt, bmp, at, 4.0, 1.0),
+                None => {
+                    if let Some(icons) = self.font(|f| &f.icons) {
+                        text(rt, gfx, b, &icons, "\u{E8D6}", at, SUB, 1.0, CENTER);
+                    }
+                }
+            }
+            let r = &self.rows[i];
+            let name = rect(row.left + 56.0, row.top, CW - 56.0 - 130.0, APP_ROW);
+            text(rt, gfx, b, &body, &r.name, name, TEXT, 1.0, LEAD);
+            let end = if long { row.right - 8.0 } else { row.right };
+            let on = cfg.apps.get(i).is_some_and(|a| a.on);
+            self.row_switch(rt, gfx, b, D2D_RECT_F { right: end, ..row }, hit, on, r.on.value);
+            let seen = D2D_RECT_F { top: row.top.max(area.top), bottom: row.bottom.min(area.bottom), ..row };
+            self.ui.hits.push((hit, seen));
+        }
+        rt.PopAxisAlignedClip();
+        if long {
+            let hot = self.grab.is_some() || self.ui.hover == Some(Hit::Scroll);
+            let t = self.thumb();
+            b.SetColor(&hex(if hot { 0x6b5f52 } else { 0x433c34 }, 1.0));
+            rt.FillRoundedRectangle(&rr(t, 2.0), b);
+            self.ui.hits.push((Hit::Scroll, D2D_RECT_F { left: t.left - 5.0, right: CX + CW, ..t }));
         }
     }
 
@@ -753,10 +929,13 @@ impl SettingsWin {
         ));
 
         let y = self.heading(rt, gfx, b, "Project", r.bottom + 24.0);
-        let rows = self.card(rt, b, y, &[64.0]);
+        let rows = self.card(rt, b, y, &[64.0, 64.0]);
         let r = rows[0];
-        self.row_label(rt, gfx, b, r, "Source code and releases", "Open-source under the MIT License", 300.0);
+        self.row_label(rt, gfx, b, r, "Source code", "Open-source under the MIT License", 300.0);
         self.button(rt, gfx, b, Hit::Credit, rect(r.right - 18.0 - 110.0, r.top + 16.0, 110.0, 32.0), "GitHub", TEXT);
+        let r = rows[1];
+        self.row_label(rt, gfx, b, r, "Check for updates", "Opens the latest release in your browser", 300.0);
+        self.button(rt, gfx, b, Hit::Updates, rect(r.right - 18.0 - 110.0, r.top + 16.0, 110.0, 32.0), "Check", TEXT);
 
         let y = self.heading(rt, gfx, b, "App", r.bottom + 24.0);
         let rows = self.card(rt, b, y, &[64.0, 64.0]);
@@ -805,6 +984,14 @@ impl SettingsWin {
 
     pub fn on_move(&mut self, x: i32, y: i32, cfg: &Config) -> Action {
         let (lx, ly) = self.ui.logical(x, y);
+        if let Some(at) = self.grab {
+            let t = self.thumb();
+            let room = APPS_H - 12.0 - (t.bottom - t.top);
+            self.scroll = ((ly - at - APPS_Y - 6.0) / room.max(1.0)).clamp(0.0, 1.0) * self.max_scroll();
+            self.ui.track();
+            self.ui.invalidate();
+            return Action::None;
+        }
         if let Some(sl) = self.active {
             self.ui.track();
             return Action::Slider(sl, self.value_at(cfg, sl, lx), false);
@@ -823,6 +1010,9 @@ impl SettingsWin {
         let h = self.ui.hit(lx, ly);
         self.ui.pressed = h;
         self.ui.invalidate();
+        if h == Some(Hit::Scroll) {
+            self.grab = Some(ly - self.thumb().top);
+        }
         if let Some(Hit::Slider(sl)) = h {
             self.active = Some(sl);
             return Action::Slider(sl, self.value_at(cfg, sl, lx), false);
@@ -837,6 +1027,7 @@ impl SettingsWin {
             self.ui.invalidate();
             return Action::Slider(sl, self.value_at(cfg, sl, lx), true);
         }
+        self.grab = None;
         let Some(h) = self.ui.click(lx, ly) else { return Action::None };
         match h {
             Hit::Nav(i) => {
@@ -857,13 +1048,22 @@ impl SettingsWin {
             Hit::MonPrev => Action::Monitor(-1),
             Hit::MonNext => Action::Monitor(1),
             Hit::Quit => Action::Quit,
-            Hit::Credit => Action::OpenAuthor,
+            Hit::Credit => Action::Open(AUTHOR_URL),
+            Hit::Updates => Action::Open(UPDATES_URL),
             Hit::Tour => Action::Tour,
-            Hit::Slider(_) => Action::None,
+            Hit::App(i) => self.rows.get(i).map_or(Action::None, |r| Action::App(r.id.clone())),
+            Hit::Slider(_) | Hit::Scroll => Action::None,
         }
     }
 
     pub fn on_wheel(&mut self, delta: i32, cfg: &Config) -> Action {
+        if matches!(self.ui.hover, Some(Hit::App(_) | Hit::Scroll)) {
+            let by = delta as f32 / WHEEL_DELTA as f32 * APP_ROW;
+            self.scroll = (self.scroll - by).clamp(0.0, self.max_scroll());
+            self.ui.hover = None; // another row is under the mouse now
+            self.ui.invalidate();
+            return Action::None;
+        }
         let Some(Hit::Slider(sl)) = self.ui.hover else { return Action::None };
         let step = match sl {
             Sl::X | Sl::Y => 4,

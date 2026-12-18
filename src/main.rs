@@ -6,6 +6,7 @@ mod anim;
 mod apps;
 mod audio;
 mod config;
+mod cover;
 mod fullscreen;
 mod gfx;
 mod media;
@@ -16,6 +17,7 @@ mod record;
 mod settings;
 mod tour;
 mod volume;
+mod wave;
 
 use std::cell::RefCell;
 
@@ -186,7 +188,7 @@ fn main() {
         if snapshot.is_none() {
             autostart::repair();
         }
-        let media = media::start(hwnd, WM_APP_MEDIA);
+        let media = media::start(hwnd, WM_APP_MEDIA, cfg.followed());
         let mut notch = Notch::new(hwnd);
         notch.reposition(&cfg);
         notch.update_targets(&cfg);
@@ -336,7 +338,7 @@ fn apply_tour(a: &mut App, act: TourAction) {
         TourAction::Swipe => {
             if let Some(t) = a.tour.as_mut() {
                 t.toggle_swipe(&mut a.cfg);
-                a.cfg.save();
+                save(a);
                 refresh_notch(a);
             }
             false
@@ -344,7 +346,7 @@ fn apply_tour(a: &mut App, act: TourAction) {
         TourAction::Style(row, act) => {
             apply(a, act);
             if a.tour.as_mut().is_some_and(|t| t.release_lock(&mut a.cfg)) {
-                a.cfg.save();
+                save(a);
                 refresh_notch(a);
             }
             if let Some(t) = a.tour.as_mut() {
@@ -368,36 +370,43 @@ fn apply_tour(a: &mut App, act: TourAction) {
 fn apply(a: &mut App, act: Action) {
     match act {
         Action::None => return,
-        Action::Slider(sl, v, save) => {
+        Action::Slider(sl, v, done) => {
             match sl {
                 Sl::X => a.cfg.x_off = v,
                 Sl::Y => a.cfg.y_off = v,
                 Sl::Scale => a.cfg.scale = v,
                 Sl::Opacity => a.cfg.opacity = v,
             }
-            if save {
-                a.cfg.save();
+            if done {
+                save(a);
             }
         }
         Action::Anchor(i) => {
             if a.cfg.anchor != i {
                 a.cfg.anchor = i;
                 a.cfg.x_off = 0; // Left/Right sit flush in the corner
-                a.cfg.save();
+                save(a);
             }
         }
         Action::View(i) => {
             a.cfg.idle_view = i;
-            a.cfg.save();
+            save(a);
         }
         Action::Timeline(i) => {
             a.cfg.timeline = i.clamp(0, 2);
-            a.cfg.save();
+            save(a);
         }
         Action::Accent(i) => {
             a.cfg.accent_cover = i == 1;
-            a.cfg.save();
+            save(a);
             a.notch.retint(&a.cfg);
+        }
+        Action::App(id) => {
+            if let Some(app) = a.cfg.apps.iter_mut().find(|x| x.id == id) {
+                app.on ^= true;
+            }
+            save(a);
+            follow(a);
         }
         Action::Toggle(i) => {
             match i {
@@ -409,6 +418,10 @@ fn apply(a: &mut App, act: Action) {
                 5 => a.cfg.scroll_volume ^= true,
                 6 => a.cfg.hide_fullscreen ^= true,
                 7 => a.cfg.peek_on_change ^= true,
+                9 => {
+                    a.cfg.toggle_only_my_apps();
+                    follow(a);
+                }
                 _ => {
                     autostart::set(!autostart::enabled());
                     if let Some(s) = a.settings.as_mut() {
@@ -416,14 +429,14 @@ fn apply(a: &mut App, act: Action) {
                     }
                 }
             }
-            a.cfg.save();
+            save(a);
             a.notch.retint(&a.cfg);
         }
         Action::Snap => {
             a.cfg.anchor = 1;
             a.cfg.x_off = 0;
             a.cfg.y_off = 0;
-            a.cfg.save();
+            save(a);
         }
         Action::Monitor(d) => {
             let mons = gfx::monitors();
@@ -434,7 +447,7 @@ fn apply(a: &mut App, act: Action) {
                 a.cfg.monitor = mons[n].name.clone();
                 a.cfg.x_off = 0;
                 a.cfg.y_off = a.cfg.y_off.min(mons[n].height() - 60);
-                a.cfg.save();
+                save(a);
             }
             if let Some(s) = a.settings.as_mut() {
                 s.mons = mons;
@@ -448,9 +461,9 @@ fn apply(a: &mut App, act: Action) {
             open_tour(a);
             return;
         }
-        Action::OpenAuthor => {
+        Action::Open(url) => {
             unsafe {
-                let url = HSTRING::from(settings::AUTHOR_URL);
+                let url = HSTRING::from(url);
                 ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL);
             }
             return;
@@ -490,6 +503,24 @@ fn toggle_hidden(a: &mut App) {
     a.notch.hidden ^= true;
     refresh_notch(a);
     a.notch.sync_shown();
+}
+
+/// Saves the settings. The settings window says so if that stops working.
+fn save(a: &mut App) {
+    let failed = a.cfg.save_failed;
+    a.cfg.save();
+    if let Some(s) = a.settings.as_ref().filter(|_| a.cfg.save_failed != failed) {
+        s.ui.invalidate();
+    }
+}
+
+/// The followed apps changed: tell the media thread.
+fn follow(a: &mut App) {
+    let apps = a.cfg.followed();
+    if apps.as_ref().is_some_and(|l| a.preferred.as_ref().is_some_and(|p| !l.contains(p))) {
+        pick_player(a, None);
+    }
+    a.media.follow(apps);
 }
 
 fn pick_player(a: &mut App, app: Option<String>) {
@@ -583,7 +614,7 @@ unsafe fn show_menu(host: HWND) {
         2 => apply(a, Action::Snap),
         3 => {
             a.cfg.locked ^= true;
-            a.cfg.save();
+            save(a);
             if let Some(s) = &a.settings {
                 s.ui.invalidate();
             }
@@ -596,7 +627,7 @@ unsafe fn show_menu(host: HWND) {
                 } else if a.cfg.hide_apps.len() < config::MAX_HIDE_APPS {
                     a.cfg.hide_apps.push(exe);
                 }
-                a.cfg.save();
+                save(a);
                 check_fullscreen(a);
             }
         }
@@ -713,6 +744,13 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_APP_MEDIA => {
             let done = with_app(|a| {
                 let t = a.media.shared.lock().map(|t| t.clone()).unwrap_or_default();
+                // Remember new apps for the list in Settings.
+                if t.apps.iter().fold(false, |new, id| a.cfg.see_app(id) || new) && a.snapshot.is_none() {
+                    save(a);
+                    if let Some(s) = &a.settings {
+                        s.ui.invalidate();
+                    }
+                }
                 a.notch.on_media(&a.gfx, &a.cfg, t);
             });
             if done.is_none() {
@@ -763,7 +801,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     apps::focus(&app);
                 }
                 if click.dragged {
-                    a.cfg.save();
+                    save(a);
                 }
                 a.notch.kick();
             });
@@ -983,7 +1021,7 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 a.tour = None; // frees the render target, bitmaps and fonts
                 if !a.cfg.tour_done {
                     a.cfg.tour_done = true;
-                    a.cfg.save();
+                    save(a);
                 }
                 SetTimer(Some(a.notch.hwnd), notch::T_TRIM, 3000, None);
             });
@@ -1062,6 +1100,11 @@ fn snapshot(a: &mut App) {
         unsafe { PostQuitMessage(failed as i32) };
         return;
     }
+    if std::env::args().any(|x| x == "--bench") {
+        bench(a, &dir);
+        unsafe { PostQuitMessage(0) };
+        return;
+    }
     let demo = std::env::args().any(|x| x == "--demo");
     // Demo screenshots use default settings rather than the user's own (never saved;
     // the app quits right after).
@@ -1116,18 +1159,31 @@ fn snapshot(a: &mut App) {
     a.cfg.expand_on_hover = saved_expand;
     a.cfg.idle_view = saved_view;
     // Demo screenshots show default options rather than the user's own settings.
-    let shown_cfg = if demo { Config::default() } else { a.cfg.clone() };
+    let mut shown_cfg = if demo { Config::default() } else { a.cfg.clone() };
+    if demo {
+        for (id, on) in [("Spotify.exe", true), ("Chrome", false), ("MSEdge", true)] {
+            shown_cfg.see_app(id);
+            if let Some(app) = shown_cfg.apps.last_mut() {
+                app.on = on;
+            }
+        }
+        shown_cfg.only_my_apps = true;
+    }
     let mut s = SettingsWin::headless(&shown_cfg);
     if demo {
         s.set_startup(false);
     }
-    for (page, name) in ["settings", "settings-appearance", "settings-position", "settings-controls", "settings-about"]
-        .into_iter()
-        .enumerate()
+    for (page, name) in
+        ["settings", "settings-apps", "settings-appearance", "settings-position", "settings-controls", "settings-about"]
+            .into_iter()
+            .enumerate()
     {
         s.show_page(page);
         let _ = s.save_png(&a.gfx, &shown_cfg, &format!("{dir}\\{name}.png"));
     }
+    shown_cfg.save_failed = true;
+    let _ = s.save_png(&a.gfx, &shown_cfg, &format!("{dir}\\settings-unsaved.png"));
+    shown_cfg.save_failed = false;
     let mut t = Tour::headless();
     t.set_startup(false);
     for step in 0..tour::STEPS {
@@ -1135,4 +1191,46 @@ fn snapshot(a: &mut App) {
         let _ = t.save_png(&a.gfx, &format!("{dir}\\tour-{}.png", step + 1));
     }
     unsafe { PostQuitMessage(0) };
+}
+
+/// `--snapshot <dir> --bench [0-2]`: plays a demo song in the open player for
+/// 15 s (with that timeline style) and writes how much CPU it took. The notch
+/// sits beside the screen, so it neither covers anything nor meets the mouse.
+#[cfg(feature = "dev")]
+fn bench(a: &mut App, dir: &str) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let cpu_ms = || unsafe {
+        let mut t = [FILETIME::default(); 4];
+        let [made, gone, kernel, user] = &mut t;
+        let _ = GetProcessTimes(GetCurrentProcess(), made, gone, kernel, user);
+        let ticks = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+        (ticks(&t[2]) + ticks(&t[3])) / 1e4
+    };
+    let timeline = std::env::args().next_back().and_then(|v| v.parse().ok()).unwrap_or(0);
+    a.cfg = Config { x_off: -9000, timeline, ..Default::default() };
+    a.notch.reposition(&a.cfg);
+    a.notch.demo(&a.gfx, &a.cfg);
+    a.notch.skip_name_intro();
+    a.notch.force_hover = Some(true);
+    a.notch.update_targets(&a.cfg);
+    let mut run = |secs| {
+        let (end, mut frames) = (Instant::now() + Duration::from_secs(secs), 0);
+        let mut msg = MSG::default();
+        while Instant::now() < end && unsafe { GetMessageW(&mut msg, Some(a.notch.hwnd), 0, 0) }.as_bool() {
+            match msg.message {
+                notch::WM_APP_FRAME => a.notch.on_frame(&a.gfx, &a.cfg),
+                WM_TIMER if msg.wParam.0 == notch::T_ANIM => a.notch.tick(&a.gfx, &a.cfg),
+                _ => continue,
+            }
+            frames += 1;
+        }
+        frames
+    };
+    run(3); // opening, colors and memory settle first
+    let (before, at) = (cpu_ms(), Instant::now());
+    let frames = run(15);
+    let secs = at.elapsed().as_secs_f64();
+    let line = format!("{:.2}% of one core, {:.1} fps", (cpu_ms() - before) / secs / 10.0, frames as f64 / secs);
+    let _ = std::fs::write(format!("{dir}\\bench.txt"), line);
 }

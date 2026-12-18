@@ -1,6 +1,9 @@
 //! Settings persistence (`%APPDATA%\MusicNotch\settings.ini`) and autostart.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone)]
 pub struct Config {
@@ -36,9 +39,26 @@ pub struct Config {
     pub peek_on_change: bool,
     /// Lower-case exe names the notch always hides over (e.g. "fc26.exe").
     pub hide_apps: Vec<String>,
+    /// Only show apps turned on in `apps`. Off: any app can be on the notch.
+    pub only_my_apps: bool,
+    /// Every app seen offering media controls, in the order they turned up.
+    pub apps: Vec<SeenApp>,
     /// The welcome tour was seen (or skipped). Existing installs count as seen.
     pub tour_done: bool,
+    /// The last save didn't work (not a setting).
+    pub save_failed: bool,
 }
+
+/// An app that has offered media controls, by its app id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenApp {
+    pub id: String,
+    /// Shown while `only_my_apps` is on.
+    pub on: bool,
+}
+
+/// Most apps remembered for "Only show my music apps".
+pub const MAX_APPS: usize = 32;
 
 /// Most apps the user can add to the "always hide over" list.
 pub const MAX_HIDE_APPS: usize = 32;
@@ -64,7 +84,10 @@ impl Default for Config {
             hide_fullscreen: true,
             peek_on_change: true,
             hide_apps: Vec::new(),
+            only_my_apps: false,
+            apps: Vec::new(),
             tour_done: false,
+            save_failed: false,
         }
     }
 }
@@ -73,10 +96,17 @@ fn path() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("MusicNotch").join("settings.ini"))
 }
 
+fn temp(p: &Path) -> PathBuf {
+    p.with_extension("ini.tmp")
+}
+
 impl Config {
     pub fn load() -> Self {
         let mut c = Self::default();
-        // A real settings file is a few hundred bytes; ignore anything huge.
+        if let Some(p) = path() {
+            let _ = fs::remove_file(temp(&p)); // left by a save that was cut short
+        }
+        // A real settings file is a few KB at most; ignore anything huge.
         let small = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() <= 64 * 1024);
         let Some(text) = path().filter(small).and_then(|p| fs::read_to_string(p).ok()) else { return c };
         c.parse(&text);
@@ -123,30 +153,82 @@ impl Config {
                         .take(MAX_HIDE_APPS)
                         .collect()
                 }
+                ("only_my_apps", _) => c.only_my_apps = b,
+                ("apps", _) => {
+                    c.apps.clear();
+                    for entry in v.split('|') {
+                        let on = entry.starts_with('+');
+                        let Some(id) = entry.strip_prefix(['+', '-']) else { continue };
+                        if c.apps.len() < MAX_APPS && c.see_app(id) {
+                            c.apps.last_mut().unwrap().on = on;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    pub fn save(&self) {
-        let Some(p) = path() else { return };
+    /// The only apps the notch may show, or `None` for any app.
+    pub fn followed(&self) -> Option<Vec<String>> {
+        self.only_my_apps.then(|| self.apps.iter().filter(|a| a.on).map(|a| a.id.clone()).collect())
+    }
+
+    /// Remembers an app that offers media controls. It starts turned off, so
+    /// it can't take over the notch by itself. Returns whether it was new.
+    pub fn see_app(&mut self, id: &str) -> bool {
+        let id = crate::media::clean_app_id(id);
+        if id.is_empty() || self.apps.iter().any(|a| a.id == id) {
+            return false;
+        }
+        if self.apps.len() >= MAX_APPS {
+            // Full: forget the app that was here longest without being chosen.
+            let Some(i) = self.apps.iter().position(|a| !a.on) else { return false };
+            self.apps.remove(i);
+        }
+        self.apps.push(SeenApp { id, on: false });
+        true
+    }
+
+    /// Turns "Only show my music apps" on or off. With no app chosen yet, it
+    /// starts with all of them, so nothing disappears until one is turned off.
+    pub fn toggle_only_my_apps(&mut self) {
+        self.only_my_apps ^= true;
+        if self.only_my_apps && self.apps.iter().all(|a| !a.on) {
+            self.apps.iter_mut().for_each(|a| a.on = true);
+        }
+    }
+
+    /// Writes the settings file. If that fails, `save_failed` says so.
+    pub fn save(&mut self) {
+        self.save_failed = !path().is_some_and(|p| self.save_to(&p));
+    }
+
+    fn save_to(&self, p: &Path) -> bool {
         if let Some(dir) = p.parent() {
             let _ = fs::create_dir_all(dir);
         }
+        // Write a copy, then swap it in: a crash or full disk mid-save can't
+        // leave a half-written settings file.
+        let tmp = temp(p);
+        let saved = fs::write(&tmp, self.text()).and_then(|_| fs::rename(&tmp, p)).is_ok();
+        if !saved {
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
+    }
+
+    fn text(&self) -> String {
         let b = |v: bool| if v { 1 } else { 0 };
-        let text = format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\ntour_done={}\n",
+        let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
+        format!(
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
-            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"), b(self.tour_done)
-        );
-        // Write a copy, then swap it in: a crash or full disk mid-save can't
-        // leave a half-written settings file.
-        let tmp = p.with_extension("ini.tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &p);
-        }
+            b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"),
+            b(self.only_my_apps), apps.join("|"), b(self.tour_done)
+        )
     }
 }
 
@@ -288,6 +370,60 @@ mod tests {
         assert_eq!(old.timeline, 2);
         assert_eq!(c.hide_apps, ["game.exe", "tool.exe"]);
         assert_eq!(c.monitor, "\\\\.\\DISPLAY2");
+    }
+
+    #[test]
+    fn remembers_the_chosen_apps() {
+        let mut c = Config::default();
+        for id in ["Spotify.exe", "Chrome", "Publisher.App_hash!App", "odd=id, é"] {
+            assert!(c.see_app(id));
+        }
+        assert!(!c.see_app("Chrome"));
+        assert_eq!(c.followed(), None);
+        c.toggle_only_my_apps(); // nothing chosen yet: starts with all of them
+        assert_eq!(c.followed().unwrap().len(), 4);
+        c.apps[1].on = false;
+        let mut back = Config::default();
+        back.parse(&c.text());
+        assert_eq!((back.only_my_apps, &back.apps), (true, &c.apps));
+        // An app first seen while the list is on stays out until it is chosen.
+        back.see_app("new.exe");
+        assert_eq!(back.followed().unwrap(), ["Spotify.exe", "Publisher.App_hash!App", "odd=id, é"]);
+        // Every app off: nothing is followed, which is not the same as no list.
+        back.apps.iter_mut().for_each(|a| a.on = false);
+        assert_eq!(back.followed(), Some(Vec::new()));
+        // Files from before 2.2 follow every app.
+        let mut old = Config::default();
+        old.parse("anchor=1\nhide_apps=game.exe\ntour_done=1");
+        assert_eq!((old.only_my_apps, old.apps.len(), old.followed()), (false, 0, None));
+    }
+
+    #[test]
+    fn odd_app_lists_are_cleaned_and_capped() {
+        let mut c = Config::default();
+        c.parse("apps=+a.exe|b.exe|-|+|+a.exe|-a.exe|-\u{202E}c\u{7}.exe|");
+        let apps: Vec<_> = c.apps.iter().map(|a| (a.id.as_str(), a.on)).collect();
+        assert_eq!(apps, [("a.exe", true), ("c.exe", false)]);
+        let long: Vec<String> = (0..500).map(|i| format!("+{i}{}", "é".repeat(3000))).collect();
+        c.parse(&format!("apps={}", long.join("|")));
+        assert_eq!(c.apps.len(), MAX_APPS);
+        assert!(c.text().len() < 64 * 1024); // `load` ignores bigger files
+        assert!(!c.see_app("late.exe")); // full of chosen apps
+        c.apps[3].on = false;
+        assert!(c.see_app("late.exe") && c.apps.len() == MAX_APPS && c.apps[31].id == "late.exe");
+    }
+
+    #[test]
+    fn says_when_saving_fails() {
+        let dir = std::env::temp_dir().join(format!("music-notch-test-{}", std::process::id()));
+        let file = dir.join("settings.ini");
+        assert!(Config::default().save_to(&file) && file.exists());
+        // The settings path is taken by a folder, so the new file can't go there.
+        let blocked = dir.join("blocked.ini");
+        fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(!Config::default().save_to(&blocked));
+        assert!(!temp(&blocked).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

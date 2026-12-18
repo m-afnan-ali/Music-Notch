@@ -26,8 +26,10 @@ use crate::{
     anim::{clamp01, ease, lerp, Spring},
     audio::Meter,
     config::Config,
+    cover::Cover,
     gfx::*,
     media::{Cmd, Track},
+    wave::Wave,
 };
 
 pub const T_ANIM: usize = 1;
@@ -135,10 +137,9 @@ const SWIPE_SKIP: f32 = 48.0;
 const PAPER: u32 = 0xefe7da;
 const GREY: u32 = 0xa89c8b;
 const ORANGE: [f32; 3] = [1.0, 0.353, 0.212];
-/// Covers often arrive a moment after the song's name.
-const ART_WAIT_SECS: f32 = 2.0;
-/// Parts of a song the writing waveform remembers the sound of.
-const WAVE_N: usize = 120;
+/// How often the open player's timeline row is redrawn when nothing else moves.
+/// Its playhead takes about a second per pixel, so more would show nothing new.
+const TIMELINE_SECS: f32 = 0.06;
 /// How far the glow reaches past the notch (logical px).
 const GLOW_H: f32 = 64.0;
 /// The glow starts this far behind the notch, so its brightest part is hidden.
@@ -167,6 +168,21 @@ impl Layouts {
     fn total(&self) -> f32 {
         self.title.as_ref().map_or(0.0, |t| t.w) + self.artist.as_ref().map_or(0.0, |t| t.w)
     }
+}
+
+/// The mark on the record's label that shows it turning. It is put into the
+/// bitmap by hand, over a saved copy of what's under it, because it moves on
+/// every frame and drawing the record and cover again costs far more.
+struct Mark {
+    /// The label's center and the record's size (logical px).
+    c: windows_numerics::Vector2,
+    r: f32,
+    /// Where the cover ends: left of it the mark is hidden.
+    edge: f32,
+    alpha: f32,
+    /// The pixels around it, without the mark.
+    area: RECT,
+    under: Vec<u8>,
 }
 
 /// A short overlay shown over the notch's content after an action.
@@ -232,19 +248,16 @@ pub struct Notch {
     cover_thumb_id: u64,
     cover: Option<ID2D1Bitmap>,
     prev_cover: Option<ID2D1Bitmap>,
+    /// The music note is what the cover fades in over.
+    prev_note: bool,
+    /// This cover's and the last one's edges are nearly black.
+    dark_edge: bool,
+    prev_dark_edge: bool,
     palette: [[f32; 3]; 3],
     palette_target: [[f32; 3]; 3],
     /// Buttons and the timeline use the cover's colors instead of the orange.
     cover_accent: bool,
-    /// A new song has no cover yet: when to stop waiting and drop the old
-    /// picture and colors.
-    art_wait: Option<Instant>,
-    /// Sound level heard at each part of the current song (below 0 = not yet).
-    wave: [f32; WAVE_N],
-    /// How many readings each part of `wave` averages.
-    wave_n: [u32; WAVE_N],
-    /// The level drawn as the lowest bar, and the span up to the tallest.
-    wave_fit: (f32, f32),
+    wave: Wave,
     wave_seed: f32,
     /// Record rotation (radians) while the player is open and playing.
     spin: f32,
@@ -263,6 +276,14 @@ pub struct Notch {
     partial_text: bool,
     text_rect: D2D_RECT_F,
     text_band: D2D_RECT_F,
+    /// Open player at rest: only the record's label and the timeline row move.
+    partial_open: bool,
+    mark: Option<Mark>,
+    row_rect: D2D_RECT_F,
+    row_due: bool,
+    row_at: Instant,
+    /// Something changed since the last frame, so the next one draws it all.
+    redraw_all: bool,
     // swipe-to-skip (locked + no hover-expand)
     swipe: Spring,
     // overlay (volume level / play-pause feedback)
@@ -357,13 +378,13 @@ impl Notch {
             cover_thumb_id: 0,
             cover: None,
             prev_cover: None,
+            prev_note: false,
+            dark_edge: false,
+            prev_dark_edge: false,
             palette: [DEFAULT_ACCENT; 3],
             palette_target: [DEFAULT_ACCENT; 3],
             cover_accent: false,
-            art_wait: None,
-            wave: [-1.0; WAVE_N],
-            wave_n: [0; WAVE_N],
-            wave_fit: (0.0, 1.0),
+            wave: Wave::new(),
             wave_seed: 0.0,
             spin: 0.0,
             glow: Glow::new(hwnd),
@@ -379,6 +400,12 @@ impl Notch {
             partial_text: false,
             text_rect: D2D_RECT_F::default(),
             text_band: D2D_RECT_F::default(),
+            partial_open: false,
+            mark: None,
+            row_rect: D2D_RECT_F::default(),
+            row_due: false,
+            row_at: Instant::now(),
+            redraw_all: true,
             swipe: Spring::new(0.0, 240.0),
             hud: Spring::new(0.0, 200.0),
             hud_kind: Hud::Volume(0.0),
@@ -605,22 +632,11 @@ impl Notch {
         if t.active {
             let new_song = t.key != self.track.key || self.lay.title.is_none();
             if new_song {
-                // The next song in the same player: its cover often comes a moment
-                // later, or is the same one, so the old picture stays until then.
-                let keep = self.track.active && self.track.app == t.app && self.cover_px.is_some();
-                if !keep {
-                    self.prev_cover = self.cover.take();
-                    self.cover_px = None;
-                    self.cover_fade.reset(0.0, 1.0);
-                }
                 self.lay.prev_title = self.lay.title.take();
-                self.cover_thumb_id = 0;
                 self.change.reset(0.0, 1.0);
                 self.marquee = 0.0;
                 self.marquee_pause = 1.8;
-                self.wave = [-1.0; WAVE_N];
-                self.wave_n = [0; WAVE_N];
-                self.wave_fit = (0.0, 1.0);
+                self.wave.start(t.key);
                 self.wave_seed = (t.key % 997) as f32 * 0.37;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
@@ -641,15 +657,7 @@ impl Notch {
                 self.badge = None;
             }
             self.track = t;
-            if new_song {
-                self.cover_accent = cfg.accent_cover;
-                self.art_wait = Some(Instant::now() + std::time::Duration::from_secs_f32(ART_WAIT_SECS));
-            }
-            if self.track.art_held && self.art_wait.is_some() {
-                // Probably the same album: keep its cover until that is settled.
-                self.art_wait = Some(Instant::now() + crate::media::ART_SETTLE + std::time::Duration::from_secs(2));
-            }
-            self.decode_cover(gfx, cfg);
+            self.take_cover(gfx, cfg);
         } else {
             // Keep the old text around so it can fade out gracefully.
             self.track.active = false;
@@ -658,25 +666,38 @@ impl Notch {
         self.update_targets(cfg);
     }
 
-    fn decode_cover(&mut self, gfx: &Gfx, cfg: &Config) {
-        if self.track.thumb_id == 0 || self.track.thumb_id == self.cover_thumb_id {
-            return;
+    fn take_cover(&mut self, gfx: &Gfx, cfg: &Config) {
+        match self.track.cover.clone() {
+            Cover::Wait => {}
+            Cover::None => {
+                self.cover_thumb_id = 0;
+                self.set_cover(None, cfg);
+            }
+            Cover::Art(id, _) if id == self.cover_thumb_id => {}
+            Cover::Art(id, bytes) => {
+                let px = ((64.0 * self.k).ceil() as u32).clamp(48, 256);
+                self.cover_thumb_id = id;
+                self.set_cover(gfx.decode_square(&bytes, px), cfg);
+            }
         }
-        let Some(bytes) = self.track.thumb.clone() else { return };
-        let px = ((64.0 * self.k).ceil() as u32).clamp(48, 256);
-        self.cover_thumb_id = self.track.thumb_id;
-        self.set_cover(gfx.decode_square(&bytes, px), cfg);
     }
 
     /// Crossfades to another cover (or to the music note) and its colors.
-    fn set_cover(&mut self, px: Option<(Vec<u8>, u32)>, cfg: &Config) {
-        self.art_wait = None;
+    fn set_cover(&mut self, mut px: Option<(Vec<u8>, u32)>, cfg: &Config) {
+        if let Some((px, _)) = &mut px {
+            // See-through covers go on black, not on the record behind them.
+            px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        }
         // The same picture again (songs from one album) just stays.
         if px != self.cover_px {
-            if self.cover_px.is_some() {
+            // A notch that is only now opening has no music note to fade from.
+            self.prev_note = self.cover_px.is_none() && self.presence.value > 0.5;
+            if self.cover_px.is_some() || self.prev_note {
                 self.prev_cover = self.cover.take();
                 self.cover_fade.reset(0.0, 1.0);
             }
+            self.prev_dark_edge = self.dark_edge;
+            self.dark_edge = px.as_ref().is_some_and(|(px, n)| has_dark_edge(px, *n));
             self.cover = None;
             self.cover_px = px;
         }
@@ -703,6 +724,7 @@ impl Notch {
     // ------------------------------------------------------------- timing
 
     pub fn kick(&mut self) {
+        self.redraw_all = true;
         if self.timer_ms != 16 {
             if self.timer_ms == 0 {
                 self.last = Instant::now();
@@ -778,14 +800,6 @@ impl Notch {
             }
         }
 
-        if let Some(t) = self.art_wait {
-            if now >= t {
-                self.set_cover(None, cfg); // no cover came
-            } else {
-                slow = true;
-            }
-        }
-
         let mut fast = self.hover_pending.is_some();
         for s in self.springs() {
             fast |= s.step(dt);
@@ -828,17 +842,7 @@ impl Notch {
             }
             // The writing waveform remembers what each part of the song sounded like.
             if playing && self.has_meter && self.track.dur > 0.0 {
-                let i = (self.track.position() / self.track.dur * WAVE_N as f64) as usize;
-                let i = i.min(WAVE_N - 1);
-                // The average, not the loudest moment: every slice of a loud
-                // song has a loud moment, which would draw a solid block.
-                self.wave_n[i] = self.wave_n[i].saturating_add(1);
-                let old = self.wave[i].max(0.0);
-                self.wave[i] = old + (self.level - old) / self.wave_n[i] as f32;
-                // Ease toward the new range, so finished bars never jump.
-                let (low, span) = wave_range(&self.wave, i);
-                let k = 1.0 - (-dt / 1.2).exp();
-                self.wave_fit = (lerp(self.wave_fit.0, low, k), lerp(self.wave_fit.1, span, k));
+                self.wave.hear(self.track.position() / self.track.dur, self.level, dt);
             }
         }
         if cfg.animate_bars && playing && self.expand.value > 0.02 {
@@ -869,11 +873,12 @@ impl Notch {
         }
 
         // When only the bars or the scrolling title move, repaint just those pixels.
-        let partial = !fast
-            && (eq_anim || marquee_fast)
-            && self.expand.value < 0.01
-            && self.hud.value < 0.001
-            && self.drawer.value < 0.001;
+        let still = !std::mem::replace(&mut self.redraw_all, fast) && !fast;
+        let calm = self.hud.value < 0.001 && self.drawer.value < 0.001;
+        self.partial_open = still && calm && self.expand.value == 1.0 && !self.scrubbing;
+        // The OG waveform moves all the time. The others just crawl along.
+        self.row_due = cfg.timeline == 1 || (now - self.row_at).as_secs_f32() >= TIMELINE_SECS;
+        let partial = self.partial_open || (still && calm && (eq_anim || marquee_fast) && self.expand.value < 0.01);
         self.partial_viz = self.viz.value > 0.5;
         self.partial_text = !self.partial_viz && marquee_fast;
         self.render_frame(gfx, cfg, partial);
@@ -1008,27 +1013,36 @@ impl Notch {
                     self.badge = bitmap_from_pixels(&rt, px, *n);
                 }
             }
-            let (w, h) = self.size;
             let shown = self.visible_bounds(cfg);
             let partial = partial && shown == self.shown;
-            let k = self.k;
             // Bind only the pixels this frame changes. Direct2D copies the bound
             // area back to the bitmap on EndDraw, so a small rect = a cheap frame.
-            let region = if partial {
-                let e = self.dirty_rect();
-                RECT {
-                    left: (((e.left - 2.0) * k).floor() as i32).max(0),
-                    top: (((e.top - 2.0) * k).floor() as i32).max(0),
-                    right: (((e.right + 2.0) * k).ceil() as i32).min(w),
-                    bottom: (((e.bottom + 2.0) * k).ceil() as i32).min(h),
-                }
+            let region = if partial && self.partial_open {
+                RECT::default() // it has its own, below
+            } else if partial {
+                self.pixels(self.dirty_rect())
             } else {
                 RECT { left: shown.0, top: shown.1, right: shown.2, bottom: shown.3 }
             };
-            if region.right <= region.left || region.bottom <= region.top {
+            if partial && self.partial_open {
+                let region = self.pixels(self.row_rect);
+                if self.row_due && region.right > region.left && region.bottom > region.top {
+                    if rt.BindDC(self.memdc, &region).is_err() {
+                        return;
+                    }
+                    self.org = (region.left as f32, region.top as f32);
+                    self.cur_dx = 0.0;
+                    rt.BeginDraw();
+                    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    rt.Clear(Some(&hex(0, 1.0)));
+                    rt.SetTransform(&self.xf());
+                    self.draw(&rt, gfx, cfg, true);
+                    self.end_draw(&rt);
+                }
+                self.paint_mark();
+            } else if region.right <= region.left || region.bottom <= region.top {
                 return;
-            }
-            if partial && self.partial_viz {
+            } else if partial && self.partial_viz {
                 let a = clamp01(1.0 - self.expand.value * 2.2) * clamp01(self.presence.value);
                 self.raster_viz(&region, a, ease(self.viz.value));
             } else {
@@ -1059,15 +1073,17 @@ impl Notch {
                     _ => {
                         rt.Clear(Some(&hex(0, 0.0)));
                         rt.SetTransform(&self.xf());
-                        self.draw(&rt, gfx, cfg);
+                        self.draw(&rt, gfx, cfg, false);
                     }
                 }
-                rt.SetTransform(&identity());
-                if let Err(e) = rt.EndDraw(None, None) {
-                    if e.code() == D2DERR_RECREATE_TARGET {
-                        self.rt = None;
-                    }
+                self.end_draw(&rt);
+                if !partial {
+                    self.lift_mark();
+                    self.paint_mark();
                 }
+            }
+            if !partial || (self.partial_open && self.row_due) {
+                self.row_at = Instant::now();
             }
 
             let alpha = (clamp01(self.vis.value) * cfg.opacity as f32 / 100.0 * 255.0).round() as u8;
@@ -1094,6 +1110,26 @@ impl Notch {
             if !partial {
                 self.update_glow(cfg);
             }
+        }
+    }
+
+    unsafe fn end_draw(&mut self, rt: &ID2D1DCRenderTarget) {
+        rt.SetTransform(&identity());
+        if let Err(e) = rt.EndDraw(None, None) {
+            if e.code() == D2DERR_RECREATE_TARGET {
+                self.rt = None;
+            }
+        }
+    }
+
+    /// The pixels a logical rectangle touches, plus a little room.
+    fn pixels(&self, r: D2D_RECT_F) -> RECT {
+        let ((w, h), k) = (self.size, self.k);
+        RECT {
+            left: (((r.left - 2.0) * k).floor() as i32).max(0),
+            top: (((r.top - 2.0) * k).floor() as i32).max(0),
+            right: (((r.right + 2.0) * k).ceil() as i32).min(w),
+            bottom: (((r.bottom + 2.0) * k).ceil() as i32).min(h),
         }
     }
 
@@ -1282,23 +1318,26 @@ impl Notch {
         }
     }
 
-    unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, cfg: &Config) {
+    unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, cfg: &Config, row_only: bool) {
         let (Some(b), Some(f)) = (self.brush.clone(), self.fonts.clone()) else { return };
         let r = self.pill_rect(cfg);
         let t = clamp01(self.expand.value);
         let pres = clamp01(self.presence.value);
 
-        if let Some(geo) = self.shape(gfx, r, t) {
-            b.SetColor(&hex(0x000000, 1.0));
-            rt.FillGeometry(&geo, &b, None);
-            if self.floating() {
-                b.SetColor(&hex(0xffffff, 0.09));
-                rt.DrawGeometry(&geo, &b, 1.0 / self.k, None);
+        if !row_only {
+            if let Some(geo) = self.shape(gfx, r, t) {
+                b.SetColor(&hex(0x000000, 1.0));
+                rt.FillGeometry(&geo, &b, None);
+                if self.floating() {
+                    b.SetColor(&hex(0xffffff, 0.09));
+                    rt.DrawGeometry(&geo, &b, 1.0 / self.k, None);
+                }
             }
+            self.buttons.clear();
+            self.cover_hit = None;
+            self.timeline_hit = None;
+            self.mark = None;
         }
-        self.buttons.clear();
-        self.cover_hit = None;
-        self.timeline_hit = None;
         if pres <= 0.01 && self.lay.title.is_none() {
             return;
         }
@@ -1340,36 +1379,42 @@ impl Notch {
         // The record slides out from behind the cover as the player opens.
         let rec = ease(clamp01((t - 0.3) / 0.7));
         let peek = cs * 0.42 * rec;
-        if rec > 0.002 {
+        if rec > 0.002 && !row_only {
             let c = v2((cover_r.left + cover_r.right) / 2.0 + peek, (cover_r.top + cover_r.bottom) / 2.0);
             self.draw_record(rt, gfx, &b, c, cs * 0.47, pres * clamp01(rec * 3.0));
+            // The cover is a little smaller while it fades in.
+            let edge = cover_r.right - if self.cover.is_some() { cs * 0.07 * (1.0 - cf) } else { 0.0 };
+            self.mark = Some(Mark {
+                c: v2(c.X + self.cur_dx, c.Y),
+                r: cs * 0.47,
+                edge: edge + self.cur_dx,
+                alpha: pres * clamp01(rec * 3.0),
+                area: RECT::default(),
+                under: Vec::new(),
+            });
         }
-        if let Some(prev) = &self.prev_cover {
-            draw_bitmap_rounded(rt, prev, cover_r, radius, pres * (1.0 - cf));
+        if cf < 1.0 && !row_only {
+            if let Some(prev) = &self.prev_cover {
+                draw_bitmap_rounded(rt, prev, cover_r, radius, pres * (1.0 - cf));
+                if self.prev_dark_edge {
+                    self.draw_edge(rt, &b, cover_r, radius, pres * (1.0 - cf));
+                }
+            } else if self.prev_note {
+                self.draw_note(rt, gfx, &b, &f.glyph, cover_r, radius, pres * (1.0 - cf));
+            }
         }
         match &self.cover {
+            _ if row_only => {}
             Some(cover) => {
                 let sc = lerp(0.86, 1.0, cf);
                 let (cx, cy) = ((cover_r.left + cover_r.right) / 2.0, (cover_r.top + cover_r.bottom) / 2.0);
                 let rr_ = rect(cx - cs * sc / 2.0, cy - cs * sc / 2.0, cs * sc, cs * sc);
                 draw_bitmap_rounded(rt, cover, rr_, radius * sc, pres * cf);
-            }
-            None => {
-                b.SetColor(&hex(0x2a2a31, pres * cf));
-                rt.FillRoundedRectangle(&rr(cover_r, radius), &b);
-                if let Some(g) = gfx.layout("♪", &f.glyph, cs, cs) {
-                    let s = cs / 34.0;
-                    b.SetColor(&hex(0x9a9aa6, pres * cf));
-                    let mut m = self.xf();
-                    m.M11 *= s;
-                    m.M22 *= s;
-                    m.M31 += (cover_r.left + (cs - g.w * s) / 2.0) * self.k;
-                    m.M32 += (cover_r.top + (cs - g.h * s) / 2.0) * self.k;
-                    rt.SetTransform(&m);
-                    rt.DrawTextLayout(v2(0.0, 0.0), &g.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                    rt.SetTransform(&self.xf());
+                if self.dark_edge {
+                    self.draw_edge(rt, &b, rr_, radius * sc, pres * cf);
                 }
             }
+            None => self.draw_note(rt, gfx, &b, &f.glyph, cover_r, radius, pres * cf),
         }
 
         let right = r.right - lerp(14.0, 18.0, t);
@@ -1416,58 +1461,8 @@ impl Notch {
         let a_exp = clamp01(t * 2.0 - 1.0) * pres;
         if a_exp > 0.002 {
             let slide = (1.0 - a_exp) * 6.0;
-            let top = r.top + 18.0 + slide;
-            if let Some(l) = &self.lay.exp_title {
-                b.SetColor(&hex(PAPER, a_exp * (1.0 - hud)));
-                rt.DrawTextLayout(v2(tx, top + 5.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            }
-            if let Some(l) = &self.lay.exp_artist {
-                b.SetColor(&hex(GREY, a_exp * (1.0 - hud)));
-                rt.DrawTextLayout(v2(tx, top + 31.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            }
-
-            let bs = 30.0;
-            let gap = 4.0;
-            let bx = right - (bs * 3.0 + gap * 2.0) + 4.0;
-            let by = top + (64.0 - bs) / 2.0;
-            for (i, cmd) in [Cmd::Prev, Cmd::Toggle, Cmd::Next].into_iter().enumerate() {
-                let br = rect(bx + i as f32 * (bs + gap), by, bs, bs);
-                self.button_glow(rt, &b, cmd, br, a_exp);
-                if cmd == Cmd::Toggle {
-                    // play / pause sits in a ring of the accent color
-                    let rad = bs / 2.0 - 0.75;
-                    let e =
-                        D2D1_ELLIPSE { point: v2(br.left + bs / 2.0, br.top + bs / 2.0), radiusX: rad, radiusY: rad };
-                    b.SetColor(&rgb(self.accent(), a_exp));
-                    rt.DrawEllipse(&e, &b, 1.5, None);
-                } else {
-                    b.SetColor(&hex(PAPER, a_exp));
-                }
-                self.draw_icon(rt, gfx, &b, cmd, br);
-                self.buttons.push((cmd, br));
-            }
-            // Which app is playing: its icon on the cover's corner.
-            if let Some(badge) = &self.badge {
-                let bs2 = 18.0;
-                let br = rect(cover_r.right - bs2 + 4.0, cover_r.bottom - bs2 + 4.0, bs2, bs2);
-                b.SetColor(&hex(0x000000, a_exp));
-                rt.FillRoundedRectangle(
-                    &rr(
-                        D2D_RECT_F {
-                            left: br.left - 2.0,
-                            top: br.top - 2.0,
-                            right: br.right + 2.0,
-                            bottom: br.bottom + 2.0,
-                        },
-                        6.0,
-                    ),
-                    &b,
-                );
-                draw_bitmap_rounded(rt, badge, br, 4.0, a_exp);
-            }
-            if hud > 0.002 {
-                let area = D2D_RECT_F { left: tx, top: top + 4.0, right: bx - 10.0, bottom: top + 54.0 };
-                self.draw_hud(rt, gfx, &b, area, a_exp * hud);
+            if !row_only {
+                self.draw_player(rt, gfx, &b, r, cover_r, (tx, right), a_exp, hud);
             }
 
             // timeline row
@@ -1477,17 +1472,21 @@ impl Notch {
             let mut row_l = lx;
             let mut row_r = right;
             if let Some(on) = self.track.shuffle {
-                let br = rect(row_l - 3.0, cy - 11.0, 22.0, 22.0);
-                self.button_glow(rt, &b, Cmd::Shuffle, br, a_exp);
-                self.draw_shuffle(rt, gfx, &b, br, on, a_exp);
-                self.buttons.push((Cmd::Shuffle, br));
+                if !row_only {
+                    let br = rect(row_l - 3.0, cy - 11.0, 22.0, 22.0);
+                    self.button_glow(rt, &b, Cmd::Shuffle, br, a_exp);
+                    self.draw_shuffle(rt, gfx, &b, br, on, a_exp);
+                    self.buttons.push((Cmd::Shuffle, br));
+                }
                 row_l += 26.0;
             }
             if let Some(mode) = self.track.repeat {
-                let br = rect(row_r - 19.0, cy - 11.0, 22.0, 22.0);
-                self.button_glow(rt, &b, Cmd::Repeat, br, a_exp);
-                self.draw_repeat(rt, gfx, &b, br, mode, a_exp);
-                self.buttons.push((Cmd::Repeat, br));
+                if !row_only {
+                    let br = rect(row_r - 19.0, cy - 11.0, 22.0, 22.0);
+                    self.button_glow(rt, &b, Cmd::Repeat, br, a_exp);
+                    self.draw_repeat(rt, gfx, &b, br, mode, a_exp);
+                    self.buttons.push((Cmd::Repeat, br));
+                }
                 row_r -= 26.0;
             }
             if self.track.dur > 0.0 {
@@ -1500,6 +1499,8 @@ impl Notch {
                 if let Some(l) = gfx.layout(&fmt_time(self.track.dur), &f.small, 60.0, 20.0) {
                     rt.DrawTextLayout(v2(row_r - l.w, cy - l.h / 2.0), &l.l, &b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
+                // Everything in this row that moves by itself, hills included.
+                self.row_rect = D2D_RECT_F { left: row_l, top: cy - 28.0, right: row_r, bottom: cy + 14.0 };
                 let (x0, x1) = (row_l + 40.0, row_r - 40.0);
                 let frac = (pos / self.track.dur) as f32;
                 if self.track.can_seek && a_exp > 0.5 {
@@ -1519,6 +1520,7 @@ impl Notch {
                     _ => self.draw_writing(rt, &b, x0, x1, cy, frac, a_exp),
                 }
             } else {
+                self.row_rect = D2D_RECT_F::default();
                 let s = if self.track.playing { "Playing" } else { "Paused" };
                 if let Some(l) = gfx.layout(s, &f.small, 120.0, 20.0) {
                     b.SetColor(&hex(GREY, a_exp));
@@ -1533,8 +1535,156 @@ impl Notch {
         }
     }
 
+    /// The open player's song name, buttons, app icon and messages.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_player(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        r: D2D_RECT_F,
+        cover_r: D2D_RECT_F,
+        (tx, right): (f32, f32),
+        a_exp: f32,
+        hud: f32,
+    ) {
+        let top = r.top + 18.0 + (1.0 - a_exp) * 6.0;
+        if let Some(l) = &self.lay.exp_title {
+            b.SetColor(&hex(PAPER, a_exp * (1.0 - hud)));
+            rt.DrawTextLayout(v2(tx, top + 5.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+        if let Some(l) = &self.lay.exp_artist {
+            b.SetColor(&hex(GREY, a_exp * (1.0 - hud)));
+            rt.DrawTextLayout(v2(tx, top + 31.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+
+        let bs = 30.0;
+        let gap = 4.0;
+        let bx = right - (bs * 3.0 + gap * 2.0) + 4.0;
+        let by = top + (64.0 - bs) / 2.0;
+        for (i, cmd) in [Cmd::Prev, Cmd::Toggle, Cmd::Next].into_iter().enumerate() {
+            let br = rect(bx + i as f32 * (bs + gap), by, bs, bs);
+            self.button_glow(rt, b, cmd, br, a_exp);
+            if cmd == Cmd::Toggle {
+                // play / pause sits in a ring of the accent color
+                let rad = bs / 2.0 - 0.75;
+                let e = D2D1_ELLIPSE { point: v2(br.left + bs / 2.0, br.top + bs / 2.0), radiusX: rad, radiusY: rad };
+                b.SetColor(&rgb(self.accent(), a_exp));
+                rt.DrawEllipse(&e, b, 1.5, None);
+            } else {
+                b.SetColor(&hex(PAPER, a_exp));
+            }
+            self.draw_icon(rt, gfx, b, cmd, br);
+            self.buttons.push((cmd, br));
+        }
+        // Which app is playing: its icon on the cover's corner.
+        if let Some(badge) = &self.badge {
+            let bs2 = 18.0;
+            let br = rect(cover_r.right - bs2 + 4.0, cover_r.bottom - bs2 + 4.0, bs2, bs2);
+            b.SetColor(&hex(0x000000, a_exp));
+            rt.FillRoundedRectangle(
+                &rr(
+                    D2D_RECT_F {
+                        left: br.left - 2.0,
+                        top: br.top - 2.0,
+                        right: br.right + 2.0,
+                        bottom: br.bottom + 2.0,
+                    },
+                    6.0,
+                ),
+                b,
+            );
+            draw_bitmap_rounded(rt, badge, br, 4.0, a_exp);
+        }
+        if hud > 0.002 {
+            let area = D2D_RECT_F { left: tx, top: top + 4.0, right: bx - 10.0, bottom: top + 54.0 };
+            self.draw_hud(rt, gfx, b, area, a_exp * hud);
+        }
+    }
+
+    /// What stands in for a cover: a music note on a grey square.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_note(
+        &self,
+        rt: &ID2D1RenderTarget,
+        gfx: &Gfx,
+        b: &ID2D1SolidColorBrush,
+        glyph: &IDWriteTextFormat,
+        r: D2D_RECT_F,
+        radius: f32,
+        a: f32,
+    ) {
+        b.SetColor(&hex(0x2a2a31, a));
+        rt.FillRoundedRectangle(&rr(r, radius), b);
+        let cs = r.right - r.left;
+        if let Some(g) = gfx.layout("♪", glyph, cs, cs) {
+            let s = cs / 34.0;
+            b.SetColor(&hex(0x9a9aa6, a));
+            let mut m = self.xf();
+            m.M11 *= s;
+            m.M22 *= s;
+            m.M31 += (r.left + (cs - g.w * s) / 2.0) * self.k;
+            m.M32 += (r.top + (cs - g.h * s) / 2.0) * self.k;
+            rt.SetTransform(&m);
+            rt.DrawTextLayout(v2(0.0, 0.0), &g.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            rt.SetTransform(&self.xf());
+        }
+    }
+
+    /// A faint line just inside a cover whose edges are as black as the notch,
+    /// so it still reads as a cover. Whole pixels wide and on whole pixels, so
+    /// it is crisp at any scale.
+    unsafe fn draw_edge(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, radius: f32, a: f32) {
+        let k = self.k;
+        let w = k.round().max(1.0) / k;
+        let line = D2D_RECT_F {
+            left: (r.left * k).round() / k + w / 2.0,
+            top: (r.top * k).round() / k + w / 2.0,
+            right: (r.right * k).round() / k - w / 2.0,
+            bottom: (r.bottom * k).round() / k - w / 2.0,
+        };
+        b.SetColor(&hex(PAPER, a * 0.2));
+        rt.DrawRoundedRectangle(&rr(line, radius - w / 2.0), b, w, None);
+    }
+
+    /// Keeps a copy of the pixels the mark moves over.
+    unsafe fn lift_mark(&mut self) {
+        let Some(mut m) = self.mark.take() else { return };
+        let d = m.r * 0.26;
+        m.area = self.pixels(rect(m.c.X - d, m.c.Y - d, d * 2.0, d * 2.0));
+        let (w, stride) = ((m.area.right - m.area.left).max(0) as usize * 4, self.dib_w as usize * 4);
+        let _ = GdiFlush();
+        for y in m.area.top..m.area.bottom {
+            let row = self.bits.add(y as usize * stride + m.area.left as usize * 4);
+            m.under.extend_from_slice(std::slice::from_raw_parts(row, w));
+        }
+        self.mark = Some(m);
+    }
+
+    /// Puts the mark where the record has turned to.
+    unsafe fn paint_mark(&self) {
+        let Some(m) = &self.mark else { return };
+        let k = self.k;
+        let (sn, cs) = self.spin.sin_cos();
+        let (cx, cy) = ((m.c.X + cs * m.r * 0.2) * k, (m.c.Y + sn * m.r * 0.2) * k);
+        let w = (m.area.right - m.area.left) as usize;
+        let paper = [16, 8, 0].map(|s| (PAPER >> s & 255) as f32);
+        let _ = GdiFlush();
+        for (i, px) in m.under.chunks_exact(4).enumerate() {
+            let (x, y) = (m.area.left + (i % w) as i32, m.area.top + (i / w) as i32);
+            let dist = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+            let seen = (x as f32 + 1.0 - m.edge * k).clamp(0.0, 1.0);
+            let a = (m.r * 0.05 * k + 0.5 - dist).clamp(0.0, 1.0) * seen * m.alpha * 0.85;
+            let d = self.bits.add((y as usize * self.dib_w as usize + x as usize) * 4);
+            for c in 0..3 {
+                *d.add(c) = lerp(px[c] as f32, paper[2 - c], a) as u8;
+            }
+            *d.add(3) = px[3];
+        }
+    }
+
     /// A record: grooves, a lit edge, a still sheen, and a label in the accent
-    /// color with a small mark that turns while the song plays.
+    /// color. The mark that turns is painted on top, see [`Mark`].
     unsafe fn draw_record(
         &self,
         rt: &ID2D1RenderTarget,
@@ -1562,16 +1712,13 @@ impl Notch {
         rt.DrawEllipse(&e(r - 0.6), b, 1.2, None);
         b.SetColor(&rgb(self.accent(), a));
         rt.FillEllipse(&e(r * 0.34), b);
-        let (sn, cs) = self.spin.sin_cos();
-        let m = v2(c.X + cs * r * 0.2, c.Y + sn * r * 0.2);
-        b.SetColor(&hex(PAPER, a * 0.85));
-        rt.FillEllipse(&D2D1_ELLIPSE { point: m, radiusX: r * 0.05, radiusY: r * 0.05 }, b);
         b.SetColor(&hex(0x000000, a));
         rt.FillEllipse(&e(r * 0.055), b);
     }
 
     /// Side A timeline: the waveform writes itself as the song plays. Played
-    /// parts show the sound heard there; what's still to come is a dotted line.
+    /// parts show the sound heard there. What's still to come is a dotted line,
+    /// with dim bars where an earlier play was heard.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_writing(
         &self,
@@ -1588,20 +1735,14 @@ impl Notch {
         let left = x0 + ((x1 - x0) - (n - 1) as f32 * pitch) / 2.0;
         let px = x0 + frac.clamp(0.0, 1.0) * (x1 - x0);
         let acc = rgb(self.accent(), alpha);
-        let (low, span) = self.wave_fit;
         for j in 0..n {
             let x = left + j as f32 * pitch;
-            if x <= px {
-                let f = (x - x0) / (x1 - x0);
-                let heard = self.wave[((f * WAVE_N as f32) as usize).min(WAVE_N - 1)];
-                // Parts played before the notch was listening get a made-up shape.
-                let lvl = if heard >= 0.0 {
-                    0.12 + 0.88 * clamp01((heard - low) / span)
-                } else {
-                    made_up(j as f32 + self.wave_seed)
-                };
+            let known = self.wave.bar((x - x0) / (x1 - x0)).map(|v| 0.12 + 0.88 * v);
+            // Parts played before the notch was listening get a made-up shape.
+            let lvl = if x <= px { Some(known.unwrap_or_else(|| made_up(j as f32 + self.wave_seed))) } else { known };
+            if let Some(lvl) = lvl {
                 let h = (3.0 + lvl * (max_h - 3.0)).round();
-                b.SetColor(&acc);
+                b.SetColor(&if x <= px { acc } else { hex(GREY, alpha * 0.36) });
                 rt.FillRoundedRectangle(&rr(rect(x - bw / 2.0, cy - h / 2.0, bw, h), bw / 2.0), b);
             } else {
                 b.SetColor(&hex(GREY, alpha * 0.45));
@@ -1828,7 +1969,7 @@ impl Notch {
             Hud::Volume(level) => {
                 // speaker
                 let x = area.left + 2.0;
-                b.SetColor(&hex(0xffffff, alpha));
+                b.SetColor(&hex(PAPER, alpha));
                 rt.FillRoundedRectangle(&rr(rect(x, cy - 3.0, 4.0, 6.0), 1.0), b);
                 if let Some(g) = triangle(&gfx.d2d, v2(x + 3.0, cy - 3.0), v2(x + 9.0, cy - 7.0), v2(x + 9.0, cy + 7.0))
                 {
@@ -1845,20 +1986,20 @@ impl Notch {
                 let (x0, x1) = (x + 18.0, area.right - lw - 10.0);
                 if x1 > x0 {
                     let bh = 5.0;
-                    b.SetColor(&hex(0xffffff, alpha * 0.18));
+                    b.SetColor(&hex(PAPER, alpha * 0.18));
                     rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, x1 - x0, bh), bh / 2.0), b);
                     b.SetColor(&rgb(self.accent(), alpha));
                     let fw = ((x1 - x0) * level).max(bh);
                     rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, fw, bh), bh / 2.0), b);
                 }
                 if let Some(l) = label {
-                    b.SetColor(&hex(0xffffff, alpha));
+                    b.SetColor(&hex(PAPER, alpha));
                     rt.DrawTextLayout(v2(area.right - l.w, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
             }
             Hud::Mute(muted) => {
                 let x = area.left + 2.0;
-                b.SetColor(&hex(0xffffff, alpha));
+                b.SetColor(&hex(PAPER, alpha));
                 rt.FillRoundedRectangle(&rr(rect(x, cy - 3.0, 4.0, 6.0), 1.0), b);
                 if let Some(g) = triangle(&gfx.d2d, v2(x + 3.0, cy - 3.0), v2(x + 9.0, cy - 7.0), v2(x + 9.0, cy + 7.0))
                 {
@@ -2463,6 +2604,7 @@ impl Notch {
             dur,
             at: Some(Instant::now()),
             key: 0xdead_beef + i as u64,
+            cover: Cover::Wait, // made below
             can_seek: true,
             shuffle: if first { Some(false) } else { self.track.shuffle },
             repeat: if first { Some(2) } else { self.track.repeat },
@@ -2839,19 +2981,6 @@ fn arc_path(gfx: &Gfx, c: windows_numerics::Vector2, r: f32, a0: f32, a1: f32) -
     }
 }
 
-/// The quietest level heard and the span up to the loudest, so each song uses
-/// the timeline's full height. A very even song keeps its bars near the middle.
-/// Skips silence and part `now`, which is still being recorded.
-fn wave_range(wave: &[f32], now: usize) -> (f32, f32) {
-    let heard = wave.iter().enumerate().filter(|(i, v)| *i != now && **v > 0.05).map(|(_, v)| v);
-    let (lo, hi) = heard.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-    if lo > hi {
-        return (0.0, 1.0);
-    }
-    let span = (hi - lo).max(0.25);
-    ((lo + hi - span) / 2.0, span)
-}
-
 /// Mixes in white until a cover color is easy to see on the black notch
 /// (4.5:1 contrast). Deep blues and reds need it.
 fn readable(c: [f32; 3]) -> [f32; 3] {
@@ -2865,6 +2994,19 @@ fn readable(c: [f32; 3]) -> [f32; 3] {
         out = c.map(|v| lerp(v, 1.0, step as f32 / 20.0));
     }
     out
+}
+
+/// Whether most of a cover's edge is nearly black, like the notch behind it.
+fn has_dark_edge(px: &[u8], n: u32) -> bool {
+    let n = n as usize;
+    if n == 0 || px.len() < n * n * 4 {
+        return false;
+    }
+    let dark = |x: usize, y: usize| px[(y * n + x) * 4..][..3].iter().all(|c| *c < 28);
+    let last = n - 1;
+    let count: usize =
+        (0..n).map(|i| [dark(i, 0), dark(i, last), dark(0, i), dark(last, i)].iter().filter(|d| **d).count()).sum();
+    count * 2 > n * 4
 }
 
 /// A plausible level for parts of a song played before the notch listened.
@@ -2905,13 +3047,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waveform_uses_the_songs_own_range() {
-        assert_eq!(wave_range(&[-1.0; 4], 0), (0.0, 1.0)); // nothing heard yet
-                                                           // silence and the part being recorded (the last one) don't count
-        let (low, span) = wave_range(&[0.0, 0.3, 0.9, 0.5, 0.1], 4);
-        assert!((low - 0.3).abs() < 1e-5 && (span - 0.6).abs() < 1e-5);
-        let (low, span) = wave_range(&[0.8, 0.8, -1.0], 2); // an even song: mid height, no blow-up
-        assert!(((0.8 - low) / span - 0.5).abs() < 1e-5);
+    fn black_covers_get_an_edge() {
+        let n = 64;
+        let cover = |f: fn(usize, usize) -> u8| -> Vec<u8> {
+            (0..n * n).flat_map(|i| [f(i % n, i / n); 4].map(|v| v.max(1))).collect()
+        };
+        assert!(has_dark_edge(&cover(|_, _| 0), n as u32));
+        assert!(has_dark_edge(&cover(|x, y| if (8..56).contains(&x) && (8..56).contains(&y) { 255 } else { 10 }), 64));
+        assert!(!has_dark_edge(&cover(|_, _| 90), n as u32));
+        assert!(!has_dark_edge(&cover(|_, y| if y == 0 { 0 } else { 200 }), n as u32)); // one dark side
+        assert!(!has_dark_edge(&[], 64));
+    }
+
+    /// The open player at rest redraws only what moves. That must give exactly
+    /// the picture a full redraw gives.
+    #[test]
+    fn open_player_partial_frames_match_full_ones() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitialize(None);
+        }
+        let gfx = Gfx::new().unwrap();
+        for (timeline, scale) in [(0, 100), (1, 125), (2, 150), (0, 160)] {
+            let cfg = Config { timeline, scale, ..Default::default() };
+            let mut n = Notch::new(HWND::default());
+            let r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            n.stage = Some(Mon { name: String::new(), rect: r, work: r, primary: true, dpi: 96 });
+            n.reposition(&cfg);
+            n.play_demo(&gfx, &cfg, 0);
+            n.skip_name_intro();
+            n.force_hover = Some(true);
+            n.update_targets(&cfg);
+            n.springs().into_iter().for_each(|s| s.snap());
+            n.palette = n.palette_target;
+            let pixels = |n: &Notch| unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts(n.bits, (n.dib_w * n.dib_h * 4) as usize).to_vec()
+            };
+            n.track.at = None; // the clock stands still; the test moves it
+            n.render(&gfx, &cfg);
+            let start = pixels(&n);
+            for step in 1..4 {
+                n.track.pos = 83.0 + step as f64 * 20.0;
+                n.spin = step as f32 * 2.1;
+                n.phase += 1.0;
+                n.hist.rotate_right(1);
+                (n.partial_open, n.row_due) = (true, true);
+                n.render_frame(&gfx, &cfg, true);
+                let partial = pixels(&n);
+                n.render(&gfx, &cfg);
+                assert!(partial == pixels(&n), "timeline {timeline} at {scale}%, step {step}");
+                assert!(partial != start);
+            }
+        }
     }
 
     #[test]
