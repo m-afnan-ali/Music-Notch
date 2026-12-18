@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [2.1.1] - 2026-12-17
+## [2.1.1] - 2026-12-18
 
 ### Fixed
 - Song names and headings now use Bricolage Grotesque. 2.1.0 included the font but showed Segoe UI instead.
