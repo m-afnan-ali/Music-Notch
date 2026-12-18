@@ -13,12 +13,12 @@ rust-version = "1.84"
 build = "build.rs"
 
 [dependencies]
-windows-numerics = "0.3"
-windows-future = "0.3"
-windows-core = "0.62"
+windows-numerics = "0.101"
+windows-future = "0.101"
+windows-core = "0.101"
 
 [dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
   "Foundation",
   "Media",
