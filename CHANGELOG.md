@@ -10,8 +10,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - When a song plays again, the Writing timeline shows its shape ahead in grey. This is kept in memory only and forgotten when the app closes.
 - *Check for updates* in Settings → About opens the latest release in your browser. The app itself still never goes online.
 - Settings tell you when they can't be saved.
+- When the cover changes in the open player, the record slips behind it and comes back with a label in the new cover's color. Another song from the same album gives the record one extra turn. The title fades over and the timeline runs back to the start.
+- Small hints: an arrow when you point at the cover (click to open the music app), a speaker when you point at the equalizer (click to mute), and one time only, *Scroll for volume*. The arrow and the speaker stop after three clicks.
+- With Windows' *Animation effects* turned off, the notch changes without movement.
 
 ### Changed
+- Pointing at the equalizer on the closed notch no longer opens the player, so you can click it to mute.
+- The record's label always has the cover's color, also with the orange accent.
 - The open player uses much less CPU while a song plays.
 - Nearly black covers have a thin, faint outline, so they no longer disappear into the notch.
 - The volume and mute displays use the same paper white as the rest of the notch.

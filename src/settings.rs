@@ -132,7 +132,7 @@ const PAGES: [(&str, &str); 6] = [
 
 const SHORTCUTS: [(&str, &str); 5] = [
     ("Open the player", "Click the album art"),
-    ("Mute or unmute", "Middle-click, or click the visualizer"),
+    ("Mute or unmute", "Click the equalizer, or middle-click"),
     ("Switch between players", "Scroll sideways"),
     ("Skip tracks", "Swipe sideways while locked"),
     ("Show or hide the notch", "Ctrl + Alt + N"),

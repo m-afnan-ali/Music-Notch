@@ -36,6 +36,8 @@ pub struct Track {
     pub active: bool,
     pub title: String,
     pub artist: String,
+    /// Empty when the player doesn't say.
+    pub album: String,
     pub playing: bool,
     /// Position in seconds at the moment `at` was captured.
     pub pos: f64,
@@ -394,6 +396,7 @@ fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
     if artist.is_empty() {
         artist = clean(&props.AlbumArtist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
     }
+    let album = clean(&props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
     let app = app_id(s);
 
     let mut h = DefaultHasher::new();
@@ -450,6 +453,7 @@ fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
         active: true,
         title,
         artist,
+        album,
         playing,
         pos,
         dur,

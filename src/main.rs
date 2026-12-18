@@ -5,10 +5,12 @@
 mod anim;
 mod apps;
 mod audio;
+mod change;
 mod config;
 mod cover;
 mod fullscreen;
 mod gfx;
+mod hints;
 mod media;
 mod notch;
 mod panel;
@@ -126,6 +128,7 @@ fn main() {
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         enable_dark_menus();
+        anim::read_reduced();
 
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
         let icon = load_icon(hinst, 32);
@@ -537,6 +540,29 @@ fn refresh_notch(a: &mut App) {
     }
 }
 
+/// Does what the notch's hints asked for: look up the mute state, or remember
+/// that the line about scrolling was seen.
+fn serve_hints(a: &mut App) {
+    if std::mem::take(&mut a.notch.want_mute) {
+        if let Some(muted) = a.volume.muted(&a.notch.track.app) {
+            a.notch.muted = muted;
+            a.notch.kick();
+        }
+    }
+    if std::mem::take(&mut a.notch.hint_shown) {
+        count_hint(a, |c| &mut c.volume_hint);
+    }
+}
+
+/// Counts one more use of something a hint is about, up to its limit.
+fn count_hint(a: &mut App, of: fn(&mut Config) -> &mut i32) {
+    let n = of(&mut a.cfg);
+    if *n < config::HINT_CLICKS {
+        *n += 1;
+        save(a);
+    }
+}
+
 struct MenuInfo {
     locked: bool,
     hidden: bool,
@@ -676,7 +702,10 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_TIMER => {
             with_app(|a| match wp.0 {
-                notch::T_ANIM => a.notch.tick(&a.gfx, &a.cfg),
+                notch::T_ANIM => {
+                    a.notch.tick(&a.gfx, &a.cfg);
+                    serve_hints(a);
+                }
                 notch::T_TRIM => {
                     let _ = KillTimer(Some(hwnd), notch::T_TRIM);
                     if a.notch.is_idle() && a.settings.is_none() {
@@ -714,7 +743,10 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         notch::WM_APP_FRAME => {
-            with_app(|a| a.notch.on_frame(&a.gfx, &a.cfg));
+            with_app(|a| {
+                a.notch.on_frame(&a.gfx, &a.cfg);
+                serve_hints(a);
+            });
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
@@ -765,6 +797,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     refresh_notch(a);
                 } else {
                     a.notch.mouse_move(x, y, &a.cfg);
+                    serve_hints(a);
                 }
             });
             return LRESULT(0);
@@ -791,12 +824,14 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     a.media.seek(secs);
                 }
                 if click.mute {
+                    count_hint(a, |c| &mut c.mute_clicks);
                     let app = a.notch.track.app.clone();
                     if let Some(muted) = a.volume.toggle_mute(&app) {
                         a.notch.show_hud(Hud::Mute(muted));
                     }
                 }
                 if click.focus {
+                    count_hint(a, |c| &mut c.cover_clicks);
                     let app = a.notch.track.app.clone();
                     apps::focus(&app);
                 }
@@ -840,6 +875,10 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if let Some((level, _)) = a.volume.nudge(&a.notch.track.app, step) {
                     a.notch.show_hud(Hud::Volume(level));
                 }
+                a.notch.scrolled();
+                if a.cfg.volume_hint == 0 {
+                    count_hint(a, |c| &mut c.volume_hint);
+                }
                 true
             });
             if handled == Some(true) {
@@ -853,6 +892,9 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if msg == WM_SETTINGCHANGE {
+                anim::read_reduced();
+            }
             if with_app(refresh_notch).is_none() {
                 let _ = PostMessageW(Some(hwnd), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0));
             }
@@ -1094,9 +1136,15 @@ fn snapshot(a: &mut App) {
         let _ = KillTimer(Some(a.notch.hwnd), T_SNAPSHOT);
     }
     let Some(dir) = a.snapshot.clone() else { return };
+    a.notch.set_suppressed(false, &a.gfx, &a.cfg); // also while something is full screen
     let _ = std::fs::create_dir_all(&dir);
     if std::env::args().any(|x| x == "--record") {
         let failed = record::run(&a.gfx, &dir).is_err();
+        unsafe { PostQuitMessage(failed as i32) };
+        return;
+    }
+    if std::env::args().any(|x| x == "--frames") {
+        let failed = record::sequences(&a.gfx, &dir).is_err();
         unsafe { PostQuitMessage(failed as i32) };
         return;
     }

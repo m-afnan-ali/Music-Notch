@@ -43,6 +43,11 @@ pub struct Config {
     pub only_my_apps: bool,
     /// Every app seen offering media controls, in the order they turned up.
     pub apps: Vec<SeenApp>,
+    /// How often the cover and the equalizer were clicked, and whether the line
+    /// about scrolling was seen. Each hint stops at its limit.
+    pub cover_clicks: i32,
+    pub mute_clicks: i32,
+    pub volume_hint: i32,
     /// The welcome tour was seen (or skipped). Existing installs count as seen.
     pub tour_done: bool,
     /// The last save didn't work (not a setting).
@@ -56,6 +61,10 @@ pub struct SeenApp {
     /// Shown while `only_my_apps` is on.
     pub on: bool,
 }
+
+/// The arrow on the cover and the speaker on the equalizer stop after this
+/// many clicks.
+pub const HINT_CLICKS: i32 = 3;
 
 /// Most apps remembered for "Only show my music apps".
 pub const MAX_APPS: usize = 32;
@@ -86,6 +95,9 @@ impl Default for Config {
             hide_apps: Vec::new(),
             only_my_apps: false,
             apps: Vec::new(),
+            cover_clicks: 0,
+            mute_clicks: 0,
+            volume_hint: 0,
             tour_done: false,
             save_failed: false,
         }
@@ -144,6 +156,9 @@ impl Config {
                 ("scroll_volume", _) => c.scroll_volume = b,
                 ("hide_fullscreen", _) => c.hide_fullscreen = b,
                 ("peek_on_change", _) => c.peek_on_change = b,
+                ("cover_clicks", Some(n)) => c.cover_clicks = n.clamp(0, HINT_CLICKS),
+                ("mute_clicks", Some(n)) => c.mute_clicks = n.clamp(0, HINT_CLICKS),
+                ("volume_hint", Some(n)) => c.volume_hint = n.clamp(0, HINT_CLICKS),
                 ("tour_done", _) => c.tour_done = b,
                 ("hide_apps", _) => {
                     c.hide_apps = v
@@ -222,12 +237,13 @@ impl Config {
         let b = |v: bool| if v { 1 } else { 0 };
         let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
         format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.peek_on_change), self.hide_apps.join("|"),
-            b(self.only_my_apps), apps.join("|"), b(self.tour_done)
+            b(self.only_my_apps), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
+            b(self.tour_done)
         )
     }
 }
@@ -411,6 +427,22 @@ mod tests {
         assert!(!c.see_app("late.exe")); // full of chosen apps
         c.apps[3].on = false;
         assert!(c.see_app("late.exe") && c.apps.len() == MAX_APPS && c.apps[31].id == "late.exe");
+    }
+
+    #[test]
+    fn hint_counters_are_kept_and_clamped() {
+        // Files from before 2.2 have none: every hint shows.
+        let mut c = Config::default();
+        c.parse("anchor=1\ntour_done=1");
+        assert_eq!((c.cover_clicks, c.mute_clicks, c.volume_hint), (0, 0, 0));
+        (c.cover_clicks, c.mute_clicks, c.volume_hint) = (2, 3, 1);
+        let mut back = Config::default();
+        back.parse(&c.text());
+        assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (2, 3, 1));
+        back.parse("cover_clicks=-4\nmute_clicks=2147483647\nvolume_hint=99");
+        assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
+        back.parse("cover_clicks=99999999999\nmute_clicks=x\nvolume_hint=");
+        assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
     }
 
     #[test]

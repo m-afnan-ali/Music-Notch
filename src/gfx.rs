@@ -23,6 +23,8 @@ pub struct Gfx {
     pub d2d: ID2D1Factory,
     pub dw: IDWriteFactory,
     pub wic: IWICImagingFactory,
+    /// Lines with round ends.
+    pub round: ID2D1StrokeStyle,
     family: HSTRING,
     /// The bundled fonts (song titles and times), when Windows could load them.
     brand: Option<IDWriteFontCollection1>,
@@ -45,7 +47,14 @@ impl Gfx {
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let family = pick_family(&dw);
             let brand = load_brand(&dw);
-            Ok(Self { d2d, dw, wic, family, brand })
+            let ends = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let round = d2d.CreateStrokeStyle(&ends, None)?;
+            Ok(Self { d2d, dw, wic, round, family, brand })
         }
     }
 

@@ -23,7 +23,7 @@ use windows::{
 
 use crate::{
     anim::{clamp01, ease, lerp, Spring},
-    config::Config,
+    config::{Config, HINT_CLICKS},
     gfx::*,
     media::Cmd,
     notch::{Hud, Notch, DEMO_SONGS},
@@ -171,10 +171,21 @@ struct Practice {
     muted: bool,
 }
 
+/// Settings for the practice notch. The tour explains everything itself, so
+/// the hints stay away.
+fn practice_cfg() -> Config {
+    Config {
+        peek_on_change: false,
+        cover_clicks: HINT_CLICKS,
+        mute_clicks: HINT_CLICKS,
+        volume_hint: 1,
+        ..Default::default()
+    }
+}
+
 impl Practice {
     fn new(hwnd: HWND) -> Self {
-        let cfg = Config { peek_on_change: false, ..Default::default() };
-        Self { notch: Notch::new(hwnd), cfg, song: 0, volume: 0.6, muted: false }
+        Self { notch: Notch::new(hwnd), cfg: practice_cfg(), song: 0, volume: 0.6, muted: false }
     }
 
     fn refresh(&mut self, gfx: &Gfx) {
@@ -408,7 +419,7 @@ impl Tour {
             p.notch.set_suppressed(true, gfx, &p.cfg);
             return;
         }
-        p.cfg = Config { peek_on_change: false, ..Default::default() };
+        p.cfg = practice_cfg();
         if step == S_SWIPE {
             (p.cfg.locked, p.cfg.expand_on_hover) = (true, false);
         }

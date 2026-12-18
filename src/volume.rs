@@ -61,6 +61,18 @@ impl Volume {
         }
     }
 
+    /// Whether the playing app is muted (the system volume if it can't be found).
+    pub fn muted(&mut self, app: &str) -> Option<bool> {
+        let sessions = self.sessions_for(app);
+        let muted = unsafe {
+            match sessions.first() {
+                Some(first) => first.GetMute(),
+                None => self.endpoint()?.GetMute(),
+            }
+        };
+        muted.ok().map(|m| m.as_bool())
+    }
+
     /// Mutes or unmutes the playing app (system volume if it can't be found).
     /// Returns the new state: true = muted.
     pub fn toggle_mute(&mut self, app: &str) -> Option<bool> {

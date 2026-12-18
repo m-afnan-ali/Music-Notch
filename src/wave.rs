@@ -14,7 +14,19 @@ const SONGS: usize = 50;
 const PAST_WEIGHT: u32 = 10;
 
 type Shape = [f32; PARTS];
+/// The level drawn as the lowest bar, and the span up to the tallest.
+type Fit = (f32, f32);
 const UNHEARD: Shape = [-1.0; PARTS];
+
+/// A song's waveform as it looked at one moment.
+pub struct Look(Shape, Fit);
+
+impl Look {
+    /// Bar height (0..1) at `frac` of the song, if it was ever heard there.
+    pub fn bar(&self, frac: f32) -> Option<f32> {
+        height(self.0[Wave::part(frac as f64)], self.1)
+    }
+}
 
 pub struct Wave {
     key: u64,
@@ -24,8 +36,7 @@ pub struct Wave {
     readings: [u32; PARTS],
     /// The same from an earlier play.
     past: Shape,
-    /// The level drawn as the lowest bar, and the span up to the tallest.
-    fit: (f32, f32),
+    fit: Fit,
     /// Other songs' shapes, the latest last.
     songs: Vec<(u64, Shape)>,
 }
@@ -86,14 +97,23 @@ impl Wave {
     pub fn bar(&self, frac: f32) -> Option<f32> {
         let i = Self::part(frac as f64);
         let v = if self.heard[i] >= 0.0 { self.heard[i] } else { self.past[i] };
-        (v >= 0.0).then(|| clamp01((v - self.fit.0) / self.fit.1))
+        height(v, self.fit)
     }
+
+    /// Keeps how it looks now, for the moment after the song changed.
+    pub fn look(&self) -> Look {
+        Look(self.shape(), self.fit)
+    }
+}
+
+fn height(v: f32, fit: Fit) -> Option<f32> {
+    (v >= 0.0).then(|| clamp01((v - fit.0) / fit.1))
 }
 
 /// The quietest level heard and the span up to the loudest, so each song uses
 /// the timeline's full height. A very even song keeps its bars near the middle.
 /// Skips silence and part `now`, which is still being recorded.
-fn range(wave: &[f32], now: usize) -> (f32, f32) {
+fn range(wave: &[f32], now: usize) -> Fit {
     let heard = wave.iter().enumerate().filter(|(i, v)| *i != now && **v > 0.05).map(|(_, v)| v);
     let (lo, hi) = heard.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
     if lo > hi {

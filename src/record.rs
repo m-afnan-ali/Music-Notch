@@ -11,10 +11,11 @@ use windows::{
 };
 
 use crate::{
-    anim::ease,
+    anim::{ease, set_reduced},
     config::Config,
+    cover::Cover,
     gfx::*,
-    media::Cmd,
+    media::{Cmd, Track},
     notch::{Hud, Notch},
 };
 
@@ -68,16 +69,26 @@ fn cursor(t: f32) -> (f32, f32) {
     (a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f)
 }
 
-pub fn run(gfx: &Gfx, dir: &str) -> Result<()> {
-    let px = |v: f32| (v * K) as i32;
+fn px(v: f32) -> i32 {
+    (v * K) as i32
+}
+
+/// A notch playing the first demo song on a pretend screen.
+fn stage(gfx: &Gfx, cfg: &Config) -> Notch {
     let r = RECT { left: 0, top: 0, right: px(SIZE.0), bottom: px(SIZE.1) };
-    let mut cfg = Config { peek_on_change: false, ..Default::default() };
     let mut n = Notch::new(HWND::default());
     n.stage = Some(Mon { name: String::new(), rect: r, work: r, primary: false, dpi: (96.0 * K) as u32 });
-    n.reposition(&cfg);
-    n.demo(gfx, &cfg);
+    n.reposition(cfg);
+    n.demo(gfx, cfg);
+    n.update_targets(cfg);
     n.settle();
-    n.render(gfx, &cfg);
+    n.render(gfx, cfg);
+    n
+}
+
+pub fn run(gfx: &Gfx, dir: &str) -> Result<()> {
+    let mut cfg = Config { peek_on_change: false, ..Default::default() };
+    let mut n = stage(gfx, &cfg);
 
     let (mut song, mut held, mut next) = (0, false, 0);
     let start = Instant::now();
@@ -118,6 +129,107 @@ pub fn run(gfx: &Gfx, dir: &str) -> Result<()> {
         n.tick(gfx, &cfg);
         save(gfx, &n, (cx, cy, held), &format!("{dir}\\frame-{frame:04}.png"))?;
     }
+    Ok(())
+}
+
+/// What happens in a sequence, besides the pointer.
+#[derive(Clone, Copy)]
+enum Act {
+    Song(usize),
+    SameAlbum,
+    NoCover,
+    Pause,
+    Mute(bool),
+}
+
+/// A name, where the pointer is at which time, and what happens when.
+type Sequence = (&'static str, &'static [(f32, f32, f32)], &'static [(f32, Act)]);
+
+const AWAY: &[(f32, f32, f32)] = &[(0.0, 452.0, 200.0)];
+/// On the open player, right of the song name.
+const OPEN: &[(f32, f32, f32)] = &[(0.0, 300.0, 100.0)];
+const SEQUENCES: [Sequence; 12] = [
+    ("new-album", OPEN, &[(1.0, Act::Song(1))]),
+    ("new-album-tinted", OPEN, &[(1.0, Act::Song(2))]),
+    ("same-album", OPEN, &[(1.0, Act::SameAlbum)]),
+    ("going-in", OPEN, &[(1.0, Act::Song(1)), (1.12, Act::Song(2))]),
+    ("coming-out", OPEN, &[(1.0, Act::Song(1)), (1.32, Act::Song(2))]),
+    ("no-cover", OPEN, &[(0.5, Act::Pause), (1.0, Act::NoCover)]),
+    ("closed", AWAY, &[(1.0, Act::Song(1))]),
+    ("reduced", &[(0.0, 452.0, 200.0), (0.8, 240.0, 20.0)], &[(1.1, Act::Song(1))]),
+    ("arrow", &[(0.0, 300.0, 100.0), (1.0, 80.0, 45.0), (1.4, 300.0, 100.0)], &[]),
+    ("speaker", &[(0.0, 452.0, 200.0), (1.0, 380.0, 20.0), (1.9, 452.0, 200.0)], &[(1.4, Act::Mute(true))]),
+    ("speaker-visualizer", &[(0.0, 452.0, 200.0), (1.0, 380.0, 20.0), (1.4, 452.0, 200.0)], &[]),
+    ("volume-line", OPEN, &[]),
+];
+
+/// `--snapshot <dir> --frames`: plays each sequence and saves its frames with
+/// the time in their names, to compare with the design.
+pub fn sequences(gfx: &Gfx, dir: &str) -> Result<()> {
+    for (name, path, acts) in SEQUENCES {
+        set_reduced(name == "reduced");
+        let cfg = Config {
+            peek_on_change: false,
+            accent_cover: name == "new-album-tinted",
+            idle_view: (name == "speaker-visualizer") as i32,
+            volume_hint: (name != "volume-line") as i32,
+            ..Default::default()
+        };
+        let mut n = stage(gfx, &cfg);
+        // Opening first takes longer than a sequence has.
+        let warm = Instant::now();
+        while warm.elapsed().as_secs_f32() < 1.0 {
+            // Over the closed bar to open it, unless the pointer starts outside.
+            let at = if path[0].1 < 440.0 && warm.elapsed().as_secs_f32() < 0.3 {
+                (240.0, 20.0)
+            } else {
+                (path[0].1, path[0].2)
+            };
+            let (x, y) = n.to_client(px(at.0), px(at.1));
+            n.mouse_move(x, y, &cfg);
+            n.tick(gfx, &cfg);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let (from, to) = if name == "volume-line" { (0.0, 4.0) } else { (0.7, 2.2) };
+        let (start, mut next, mut shot) = (Instant::now(), 0, from);
+        loop {
+            let t = start.elapsed().as_secs_f32();
+            if t > to {
+                break;
+            }
+            while let Some((_, act)) = acts.get(next).filter(|a| a.0 <= t) {
+                next += 1;
+                let song = |n: &Notch, cover| Track {
+                    title: "Exit Lights".into(),
+                    key: n.track.key + 100,
+                    pos: 0.0,
+                    at: Some(Instant::now()),
+                    cover,
+                    ..n.track.clone()
+                };
+                match *act {
+                    Act::Song(i) => n.play_demo(gfx, &cfg, i),
+                    Act::SameAlbum => {
+                        n.track.album = "Coast".into();
+                        n.on_media(gfx, &cfg, song(&n, Cover::Wait));
+                    }
+                    Act::NoCover => n.on_media(gfx, &cfg, song(&n, Cover::None)),
+                    Act::Pause => n.track.playing = false,
+                    Act::Mute(on) => n.show_hud(Hud::Mute(on)),
+                }
+            }
+            let at = path[path.iter().rposition(|p| p.0 <= t).unwrap_or(0)];
+            let (x, y) = n.to_client(px(at.1), px(at.2));
+            n.mouse_move(x, y, &cfg);
+            n.tick(gfx, &cfg);
+            if t >= shot {
+                shot += if name == "volume-line" { 0.12 } else { 0.03 };
+                save(gfx, &n, (at.1, at.2, false), &format!("{dir}\\{name}-{:04}.png", (t * 1000.0) as u32))?;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    set_reduced(false);
     Ok(())
 }
 
