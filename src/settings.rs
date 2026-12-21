@@ -136,7 +136,7 @@ const SHORTCUTS: [(&str, &str); 5] = [
     ("Mute or unmute", "Click the equalizer, or middle-click"),
     ("Switch between players", "Scroll sideways"),
     ("Skip tracks", "Swipe sideways while locked"),
-    ("Show or hide the notch", "Ctrl + Alt + N"),
+    ("Show or hide the notch", ""), // see `hotkey::label`
 ];
 
 struct Fonts {
@@ -880,6 +880,7 @@ impl SettingsWin {
         let rows = self.card(rt, b, y, &[44.0; 5]);
         let Some(body) = self.font(|f| &f.body) else { return };
         for (row, (what, how)) in rows.into_iter().zip(SHORTCUTS) {
+            let how = if how.is_empty() { crate::hotkey::label() } else { how };
             self.row_label(rt, gfx, b, row, what, "", 220.0);
             text(
                 rt,

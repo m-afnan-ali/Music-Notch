@@ -173,7 +173,17 @@ pub fn display_name(app: &str) -> String {
         let mut c = stem.chars();
         c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
     });
-    name.chars().filter(|c| !c.is_control()).take(40).collect()
+    shorten(&name)
+}
+
+fn shorten(name: &str) -> String {
+    let mut chars = name.chars().filter(|c| !c.is_control());
+    let mut out: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
 }
 
 /// The app's icon as premultiplied BGRA pixels (`px` × `px`).
@@ -256,5 +266,15 @@ pub fn foreground_app() -> Option<(String, HWND)> {
             return None;
         }
         Some((process_path(pid)?, fg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_names_show_that_they_are_cut() {
+        assert_eq!(super::shorten("Spotify"), "Spotify");
+        assert_eq!(super::shorten(&"a".repeat(40)), "a".repeat(40));
+        assert_eq!(super::shorten(&format!("{} bcd", "a".repeat(39))), format!("{}…", "a".repeat(39)));
     }
 }

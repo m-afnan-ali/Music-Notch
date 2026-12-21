@@ -12,6 +12,7 @@ mod cover;
 mod fullscreen;
 mod gfx;
 mod hints;
+mod hotkey;
 mod media;
 mod notch;
 mod panel;
@@ -40,9 +41,7 @@ use windows::{
     Win32::System::ProcessStatus::K32EmptyWorkingSet,
     Win32::System::Threading::{CreateMutexW, GetCurrentProcess},
     Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
-    Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    },
+    Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
     Win32::UI::Shell::*,
     Win32::UI::WindowsAndMessaging::*,
 };
@@ -94,9 +93,6 @@ struct App {
     /// Sideways-scroll accumulator for switching players.
     hwheel: i32,
 }
-
-/// Id of the show/hide hotkey (Ctrl+Alt+N).
-const HOTKEY_TOGGLE: i32 = 1;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -208,8 +204,7 @@ fn main() {
         notch.sync_shown();
         SetTimer(Some(hwnd), T_TOPMOST, 1000, None);
         fullscreen::watch_foreground(hwnd, WM_APP_FOREGROUND);
-        // Ctrl+Alt+N shows/hides the notch (skipped quietly if another app owns it).
-        let _ = RegisterHotKey(Some(host), HOTKEY_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x4E);
+        hotkey::register(host);
 
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if snapshot.is_some() {
@@ -651,12 +646,7 @@ unsafe fn show_menu(host: HWND) {
     let _ = AppendMenuW(m, MF_STRING, 7, w!("Welcome tour"));
     let _ = AppendMenuW(m, MF_STRING, 2, w!("Snap to top center"));
     let _ = AppendMenuW(m, MF_STRING | check(info.locked), 3, w!("Lock position"));
-    let _ = AppendMenuW(
-        m,
-        MF_STRING,
-        4,
-        if info.hidden { w!("Show notch\tCtrl+Alt+N") } else { w!("Hide notch\tCtrl+Alt+N") },
-    );
+    let _ = AppendMenuW(m, MF_STRING, 4, hotkey::menu(info.hidden));
 
     // Strings must outlive the menu.
     let mut labels: Vec<HSTRING> = Vec::new();
@@ -721,7 +711,7 @@ unsafe fn show_menu(host: HWND) {
 }
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_HOTKEY && wp.0 as i32 == HOTKEY_TOGGLE {
+    if msg == WM_HOTKEY && wp.0 as i32 == hotkey::TOGGLE {
         with_app(toggle_hidden);
         return LRESULT(0);
     }

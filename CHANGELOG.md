@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The last song's cover no longer stays for about ten seconds when the next song has none.
 - A short pause between two songs no longer clears the notch.
 - A cover that arrives late fades in over the music note.
+- On keyboards where AltGr+N types a letter, such as Polish ones, the shortcut is now Ctrl+Alt+Shift+N, so the letter works again.
 - The timeline no longer runs while a song is still loading, or after pressing play when the player has nothing to play.
 
 ## [2.1.1] - 2026-12-18
