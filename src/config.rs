@@ -45,6 +45,8 @@ pub struct Config {
     pub only_my_apps: bool,
     /// Every app seen offering media controls, in the order they turned up.
     pub apps: Vec<SeenApp>,
+    /// `only_my_apps` was used before, so the choice in `apps` is the user's.
+    pub apps_chosen: bool,
     /// How often the cover and the equalizer were clicked, and whether the line
     /// about scrolling was seen. Each hint stops at its limit.
     pub cover_clicks: i32,
@@ -98,6 +100,7 @@ impl Default for Config {
             hide_apps: Vec::new(),
             only_my_apps: false,
             apps: Vec::new(),
+            apps_chosen: false,
             cover_clicks: 0,
             mute_clicks: 0,
             volume_hint: 0,
@@ -173,12 +176,13 @@ impl Config {
                         .collect()
                 }
                 ("only_my_apps", _) => c.only_my_apps = b,
+                ("apps_chosen", _) => c.apps_chosen = b,
                 ("apps", _) => {
                     c.apps.clear();
                     for entry in v.split('|') {
                         let on = entry.starts_with('+');
                         let Some(id) = entry.strip_prefix(['+', '-']) else { continue };
-                        if c.apps.len() < MAX_APPS && c.see_app(id) {
+                        if c.apps.len() < MAX_APPS && c.see_app(id, &[]) {
                             c.apps.last_mut().unwrap().on = on;
                         }
                     }
@@ -195,25 +199,28 @@ impl Config {
 
     /// Remembers an app that offers media controls. It starts turned off, so
     /// it can't take over the notch by itself. Returns whether it was new.
-    pub fn see_app(&mut self, id: &str) -> bool {
+    /// `open` apps are not forgotten to make room, or two of them would push
+    /// each other out again and again.
+    pub fn see_app(&mut self, id: &str, open: &[String]) -> bool {
         let id = crate::media::clean_app_id(id);
         if id.is_empty() || self.apps.iter().any(|a| a.id == id) {
             return false;
         }
         if self.apps.len() >= MAX_APPS {
             // Full: forget the app that was here longest without being chosen.
-            let Some(i) = self.apps.iter().position(|a| !a.on) else { return false };
+            let Some(i) = self.apps.iter().position(|a| !a.on && !open.contains(&a.id)) else { return false };
             self.apps.remove(i);
         }
         self.apps.push(SeenApp { id, on: false });
         true
     }
 
-    /// Turns "Only show my music apps" on or off. With no app chosen yet, it
-    /// starts with all of them, so nothing disappears until one is turned off.
+    /// Turns "Only show my music apps" on or off. The first time it starts with
+    /// all of them, so nothing disappears until one is turned off.
     pub fn toggle_only_my_apps(&mut self) {
         self.only_my_apps ^= true;
-        if self.only_my_apps && self.apps.iter().all(|a| !a.on) {
+        if self.only_my_apps && !self.apps_chosen && !self.apps.is_empty() {
+            self.apps_chosen = true;
             self.apps.iter_mut().for_each(|a| a.on = true);
         }
     }
@@ -241,12 +248,12 @@ impl Config {
         let b = |v: bool| if v { 1 } else { 0 };
         let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
         format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps_chosen={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.tuck), b(self.peek_on_change), self.hide_apps.join("|"),
-            b(self.only_my_apps), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
+            b(self.only_my_apps), b(self.apps_chosen), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
             b(self.tour_done)
         )
     }
@@ -396,9 +403,9 @@ mod tests {
     fn remembers_the_chosen_apps() {
         let mut c = Config::default();
         for id in ["Spotify.exe", "Chrome", "Publisher.App_hash!App", "odd=id, é"] {
-            assert!(c.see_app(id));
+            assert!(c.see_app(id, &[]));
         }
-        assert!(!c.see_app("Chrome"));
+        assert!(!c.see_app("Chrome", &[]));
         assert_eq!(c.followed(), None);
         c.toggle_only_my_apps(); // nothing chosen yet: starts with all of them
         assert_eq!(c.followed().unwrap().len(), 4);
@@ -407,11 +414,17 @@ mod tests {
         back.parse(&c.text());
         assert_eq!((back.only_my_apps, &back.apps), (true, &c.apps));
         // An app first seen while the list is on stays out until it is chosen.
-        back.see_app("new.exe");
+        back.see_app("new.exe", &[]);
         assert_eq!(back.followed().unwrap(), ["Spotify.exe", "Publisher.App_hash!App", "odd=id, é"]);
         // Every app off: nothing is followed, which is not the same as no list.
         back.apps.iter_mut().for_each(|a| a.on = false);
         assert_eq!(back.followed(), Some(Vec::new()));
+        // And it stays that way when the list is turned off and on, also later.
+        back.toggle_only_my_apps();
+        let mut again = Config::default();
+        again.parse(&back.text());
+        again.toggle_only_my_apps();
+        assert_eq!(again.followed(), Some(Vec::new()));
         // Files from before 2.2 follow every app.
         let mut old = Config::default();
         old.parse("anchor=1\nhide_apps=game.exe\ntour_done=1");
@@ -428,9 +441,11 @@ mod tests {
         c.parse(&format!("apps={}", long.join("|")));
         assert_eq!(c.apps.len(), MAX_APPS);
         assert!(c.text().len() < 64 * 1024); // `load` ignores bigger files
-        assert!(!c.see_app("late.exe")); // full of chosen apps
+        assert!(!c.see_app("late.exe", &[])); // full of chosen apps
         c.apps[3].on = false;
-        assert!(c.see_app("late.exe") && c.apps.len() == MAX_APPS && c.apps[31].id == "late.exe");
+        let open = [c.apps[3].id.clone(), "late.exe".to_string()];
+        assert!(!c.see_app("late.exe", &open)); // the one to forget is open too
+        assert!(c.see_app("late.exe", &[]) && c.apps.len() == MAX_APPS && c.apps[31].id == "late.exe");
     }
 
     #[test]

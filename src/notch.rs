@@ -416,6 +416,8 @@ pub struct Notch {
     /// The pointer left the bar: don't tuck before this.
     stay_until: Option<Instant>,
     tuck_ms: u32,
+    /// Shown before the player confirmed it: until when, and what it last said.
+    guessed: Option<(Instant, Track)>,
     /// Where the strip's playhead was drawn. `None` draws the strip again.
     strip_head: Option<Option<i32>>,
     // small icon of the playing app on the cover
@@ -552,6 +554,7 @@ impl Notch {
             beside: false,
             stay_until: None,
             tuck_ms: 0,
+            guessed: None,
             strip_head: None,
             badge_app: String::new(),
             badge_px: None,
@@ -1018,7 +1021,7 @@ impl Notch {
                 self.change.reset(0.0, 1.0);
                 self.marquee = 0.0;
                 self.marquee_pause = 1.8;
-                self.wave.start(t.key);
+                self.wave.start(t.key, t.position(), t.dur, now);
                 self.wave_seed = (t.key % 997) as f32 * 0.37;
                 // The name always gets its moment when a new song starts.
                 self.name_until = Some(Instant::now() + std::time::Duration::from_secs_f32(NAME_SECS));
@@ -1032,6 +1035,8 @@ impl Notch {
                     self.lay.exp_title = gfx.layout(&t.title, &f.exp_title, EXP_TITLE_W, 30.0);
                     self.lay.exp_artist = gfx.layout(&t.artist, &f.exp_artist, EXP_ARTIST_W, 24.0);
                 }
+            } else {
+                self.wave.update(t.position(), t.dur, Instant::now());
             }
             if t.app != self.badge_app {
                 self.badge_app = t.app.clone();
@@ -1039,13 +1044,25 @@ impl Notch {
                 self.badge = None;
             }
             self.track = t;
+            self.guessed = None;
             self.take_cover(gfx, cfg);
         } else {
             // Keep the old text around so it can fade out gracefully.
             self.track.active = false;
             self.track.playing = false;
+            self.guessed = None;
         }
         self.update_targets(cfg);
+    }
+
+    /// Something is about to be shown before the player confirms it. If it
+    /// doesn't, what it last said comes back after `ms`.
+    fn guess(&mut self, ms: u64) {
+        let until = Instant::now() + std::time::Duration::from_millis(ms);
+        match &mut self.guessed {
+            Some((at, _)) => *at = until,
+            None => self.guessed = Some((until, self.track.clone())),
+        }
     }
 
     fn take_cover(&mut self, gfx: &Gfx, cfg: &Config) {
@@ -1211,6 +1228,15 @@ impl Notch {
                 slow = true;
             }
         }
+        if let Some((t, _)) = &self.guessed {
+            if now >= *t {
+                // The player did nothing with the click.
+                self.track = self.guessed.take().unwrap().1;
+                self.update_targets(cfg);
+            } else {
+                slow = true;
+            }
+        }
         if let Some(t) = self.hud_until {
             if now >= t {
                 self.hud_until = None;
@@ -1292,8 +1318,8 @@ impl Notch {
                 self.eq[i] = lerp(self.eq[i], target, 1.0 - (-dt * 18.0).exp());
             }
             // The writing waveform remembers what each part of the song sounded like.
-            if playing && self.has_meter && self.track.dur > 0.0 {
-                self.wave.hear(self.track.position() / self.track.dur, self.level, dt);
+            if playing && !self.track.stalled && self.has_meter && self.track.dur > 0.0 {
+                self.wave.hear(self.track.position() / self.track.dur, self.level, dt, now);
             }
         }
         if cfg.animate_bars && playing && self.expand.value > 0.02 && !reduced() {
@@ -1354,7 +1380,7 @@ impl Notch {
             16
         } else if eq_anim || marquee_fast {
             33
-        } else if strip && playing && self.track.dur > 0.0 {
+        } else if strip && playing && !self.track.stalled && self.track.dur > 0.0 {
             strip::next_move(self.track.position(), self.track.dur, self.strip_room())
         } else if slow {
             250
@@ -1629,6 +1655,9 @@ impl Notch {
 
     /// The pixels a logical rectangle touches, plus a little room.
     fn pixels(&self, r: D2D_RECT_F) -> RECT {
+        if r.right <= r.left || r.bottom <= r.top {
+            return RECT::default(); // nothing, and no room around it either
+        }
         let ((w, h), k) = (self.size, self.k);
         RECT {
             left: (((r.left - 2.0) * k).floor() as i32).max(0),
@@ -3229,13 +3258,14 @@ impl Notch {
         if let Some(p) = self.pressed.take() {
             if self.btn_at(lx, ly) == Some(p) {
                 cmd = Some(p);
-                // Optimistic UI - Windows confirms a moment later.
+                // Optimistic UI - Windows confirms a moment later. The song's clock
+                // waits for that: the player may still be loading.
+                self.guess(2500);
                 match p {
                     Cmd::Toggle => {
-                        let pos = self.track.position();
-                        self.track.pos = pos;
-                        self.track.at = Some(Instant::now());
+                        self.track.pos = self.track.position();
                         self.track.playing = !self.track.playing;
+                        self.track.stalled = self.track.playing;
                     }
                     Cmd::Shuffle => self.track.shuffle = self.track.shuffle.map(|on| !on),
                     Cmd::Repeat => self.track.repeat = self.track.repeat.map(|m| [2, 0, 1][m.min(2) as usize]),
@@ -3255,6 +3285,9 @@ impl Notch {
         if std::mem::take(&mut self.scrubbing) && self.track.dur > 0.0 {
             let secs = self.scrub_frac as f64 * self.track.dur;
             out.seek = Some(secs);
+            if (secs - self.track.position()).abs() > 1.5 {
+                self.guess(3000); // closer than that isn't reported back
+            }
             self.track.pos = secs;
             self.track.at = Some(Instant::now());
         }
@@ -3860,6 +3893,32 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitialize(None);
         }
+    }
+
+    /// Pressing play while the player has nothing to play: the timeline stays
+    /// where it is, and the button goes back to what is really going on.
+    #[test]
+    fn a_play_that_does_nothing_is_taken_back() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config { peek_on_change: false, ..Default::default() };
+        let mut n = playing(&gfx, &cfg, true);
+        n.track.playing = false;
+        n.track.pos = 5.0;
+        n.guess(200);
+        (n.track.playing, n.track.stalled) = (true, true);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        n.tick(&gfx, &cfg);
+        assert!(n.track.playing && n.track.position() == 5.0);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        n.tick(&gfx, &cfg);
+        assert!(!n.track.playing && n.guessed.is_none() && n.track.position() == 5.0);
+        // If the player does start, its word counts.
+        n.guess(50);
+        n.on_media(&gfx, &cfg, Track { playing: true, at: Some(Instant::now()), ..n.track.clone() });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        n.tick(&gfx, &cfg);
+        assert!(n.track.playing && n.track.position() > 5.0);
     }
 
     /// Only the change itself may redraw the whole open player.

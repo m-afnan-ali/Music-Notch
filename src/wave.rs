@@ -4,6 +4,8 @@
 //! Shapes live in memory only. Nothing is written to disk, and closing the app
 //! forgets them.
 
+use std::time::{Duration, Instant};
+
 use crate::anim::{clamp01, lerp};
 
 /// Parts of a song the waveform remembers the sound of.
@@ -30,6 +32,8 @@ impl Look {
 
 pub struct Wave {
     key: u64,
+    /// The song's length in seconds, 0 while it isn't known.
+    dur: f64,
     /// Sound level heard at each part of this play (below 0 = not yet).
     heard: Shape,
     /// How many readings each part of `heard` averages.
@@ -38,28 +42,93 @@ pub struct Wave {
     past: Shape,
     fit: Fit,
     /// Other songs' shapes, the latest last.
-    songs: Vec<(u64, Shape)>,
+    songs: Vec<Known>,
+    late: Late,
+}
+
+struct Known {
+    key: u64,
+    dur: f64,
+    shape: Shape,
+}
+
+/// Players often send a new song's title a moment before its position. Until
+/// then the position is still the old song's, and nothing heard belongs there.
+#[derive(Default)]
+struct Late(Option<(f64, Instant)>);
+
+impl Late {
+    /// A position this close to the start can't be told from a real one.
+    const START: f64 = 2.0;
+    /// A song that really starts further in is listened to after this.
+    const LONGEST: Duration = Duration::from_secs(3);
+
+    fn song(&mut self, pos: f64, now: Instant) {
+        self.0 = (pos > Self::START).then_some((pos, now));
+    }
+
+    /// The player reports `pos`: a jump means the new song's has arrived.
+    fn position(&mut self, pos: f64, now: Instant) {
+        if let Some((from, at)) = self.0 {
+            let after = now.saturating_duration_since(at).as_secs_f64();
+            if pos < from - 1.0 || pos > from + after + 1.5 {
+                self.0 = None;
+            }
+        }
+    }
+
+    fn waiting(&mut self, now: Instant) -> bool {
+        self.0 = self.0.filter(|(_, at)| now.saturating_duration_since(*at) < Self::LONGEST);
+        self.0.is_some()
+    }
 }
 
 impl Wave {
     pub fn new() -> Self {
-        Self { key: 0, heard: UNHEARD, readings: [0; PARTS], past: UNHEARD, fit: (0.0, 1.0), songs: Vec::new() }
+        Self {
+            key: 0,
+            dur: 0.0,
+            heard: UNHEARD,
+            readings: [0; PARTS],
+            past: UNHEARD,
+            fit: (0.0, 1.0),
+            songs: Vec::new(),
+            late: Late::default(),
+        }
     }
 
     /// Another song starts: puts this one away and looks the new one up.
-    pub fn start(&mut self, key: u64) {
+    /// `pos` and `dur` are what the player says about it so far, in seconds.
+    pub fn start(&mut self, key: u64, pos: f64, dur: f64, now: Instant) {
         let shape = self.shape();
         if shape.iter().any(|v| *v >= 0.0) {
-            self.songs.retain(|s| s.0 != self.key);
+            self.songs.retain(|s| s.key != self.key);
             if self.songs.len() >= SONGS {
                 self.songs.remove(0);
             }
-            self.songs.push((self.key, shape));
+            self.songs.push(Known { key: self.key, dur: self.dur, shape });
         }
         self.key = key;
+        self.late.song(pos, now);
+        self.look_up(dur);
+    }
+
+    /// The player says again where the song is and how long it is.
+    pub fn update(&mut self, pos: f64, dur: f64, now: Instant) {
+        self.late.position(pos, now);
+        // Another length: what was heard so far was put in the wrong places.
+        if dur > 0.0 && !same_length(dur, self.dur) {
+            self.look_up(dur);
+        }
+    }
+
+    fn look_up(&mut self, dur: f64) {
+        self.dur = dur;
         self.heard = UNHEARD;
         self.readings = [0; PARTS];
-        self.past = self.songs.iter().find(|s| s.0 == key).map_or(UNHEARD, |s| s.1);
+        // Another version of a song (live, extended) has its own shape.
+        let known = self.songs.iter().find(|s| s.key == self.key && same_length(s.dur, dur));
+        self.past = known.map_or(UNHEARD, |s| s.shape);
         // A known song starts at the scale it will have, so nothing has to move.
         self.fit = range(&self.past, PARTS);
     }
@@ -75,7 +144,10 @@ impl Wave {
     }
 
     /// Listens for `dt` seconds at `frac` of the song.
-    pub fn hear(&mut self, frac: f64, level: f32, dt: f32) {
+    pub fn hear(&mut self, frac: f64, level: f32, dt: f32, now: Instant) {
+        if self.late.waiting(now) {
+            return;
+        }
         let i = Self::part(frac);
         if self.heard[i] < 0.0 && self.past[i] >= 0.0 {
             // Carry on from the remembered level, so its bar doesn't jump as
@@ -106,6 +178,11 @@ impl Wave {
     }
 }
 
+/// Players round a song's length differently from one play to the next.
+fn same_length(a: f64, b: f64) -> bool {
+    (a - b).abs() <= (a.max(b) * 0.02).max(2.0)
+}
+
 fn height(v: f32, fit: Fit) -> Option<f32> {
     (v >= 0.0).then(|| clamp01((v - fit.0) / fit.1))
 }
@@ -132,11 +209,15 @@ mod tests {
         0.5 + 0.35 * (i as f32 * 0.4).sin()
     }
 
+    fn start(w: &mut Wave, key: u64) {
+        w.start(key, 0.0, 200.0, Instant::now());
+    }
+
     /// Plays parts `from..to`, 1.8 s each at 30 readings a second.
     fn play(w: &mut Wave, from: usize, to: usize) {
         for i in from..to {
             for _ in 0..54 {
-                w.hear((i as f64 + 0.5) / PARTS as f64, song(i), 1.0 / 30.0);
+                w.hear((i as f64 + 0.5) / PARTS as f64, song(i), 1.0 / 30.0, Instant::now());
             }
         }
     }
@@ -157,12 +238,12 @@ mod tests {
     #[test]
     fn remembers_a_song_that_plays_again() {
         let mut w = Wave::new();
-        w.start(1);
+        start(&mut w, 1);
         assert_eq!(w.bar(at(5)), None);
         play(&mut w, 0, 60);
-        w.start(2);
+        start(&mut w, 2);
         assert_eq!(w.bar(at(5)), None); // another song
-        w.start(1);
+        start(&mut w, 1);
         assert!(w.bar(at(5)).is_some() && w.bar(at(59)).is_some());
         assert_eq!(w.bar(at(60)), None); // never heard
     }
@@ -170,10 +251,10 @@ mod tests {
     #[test]
     fn bars_do_not_jump_when_the_song_plays_again() {
         let mut w = Wave::new();
-        w.start(1);
+        start(&mut w, 1);
         play(&mut w, 0, PARTS);
-        w.start(2);
-        w.start(1);
+        start(&mut w, 2);
+        start(&mut w, 1);
         let before: Vec<f32> = (0..PARTS).map(|i| w.bar(at(i)).unwrap()).collect();
         for i in 0..PARTS {
             play(&mut w, i, i + 1);
@@ -186,18 +267,18 @@ mod tests {
     #[test]
     fn seeking_keeps_what_was_heard() {
         let mut w = Wave::new();
-        w.start(1);
+        start(&mut w, 1);
         play(&mut w, 0, 30);
         play(&mut w, 80, 90); // skipped ahead
         assert_eq!(w.bar(at(50)), None);
         play(&mut w, 0, 2); // and back to the start
         assert!(w.bar(at(20)).is_some() && w.bar(at(85)).is_some());
         // The next play fills the hole and keeps the rest.
-        w.start(2);
-        w.start(1);
+        start(&mut w, 2);
+        start(&mut w, 1);
         play(&mut w, 40, 60);
-        w.start(2);
-        w.start(1);
+        start(&mut w, 2);
+        start(&mut w, 1);
         assert!([20, 50, 85].iter().all(|i| w.bar(at(*i)).is_some()));
         assert_eq!(w.bar(at(100)), None);
     }
@@ -206,18 +287,61 @@ mod tests {
     fn forgets_the_oldest_song() {
         let mut w = Wave::new();
         for key in 0..SONGS as u64 + 1 {
-            w.start(key);
+            start(&mut w, key);
             play(&mut w, 0, 3);
             if key == 10 {
-                w.start(0); // played again, so song 1 is now the oldest
+                start(&mut w, 0); // played again, so song 1 is now the oldest
                 play(&mut w, 0, 3);
             }
         }
-        w.start(999);
+        start(&mut w, 999);
         assert_eq!(w.songs.len(), SONGS);
-        w.start(1);
+        start(&mut w, 1);
         assert_eq!(w.bar(at(0)), None);
-        w.start(0);
+        start(&mut w, 0);
         assert!(w.bar(at(0)).is_some());
+    }
+
+    #[test]
+    fn waits_for_a_late_position() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        // The title comes 600 ms before the position: nothing lands at 70%.
+        let mut w = Wave::new();
+        w.start(1, 140.0, 200.0, t);
+        w.hear(0.70, 0.5, 0.03, ms(100));
+        w.update(140.3, 200.0, ms(300)); // still the old song's
+        w.hear(0.70, 0.5, 0.03, ms(500));
+        w.update(0.2, 200.0, ms(600));
+        w.hear(0.001, 0.5, 0.03, ms(630));
+        assert!(w.bar(0.70).is_none() && w.bar(0.001).is_some());
+        // A song that really starts in the middle is heard after a moment.
+        w.start(2, 140.0, 200.0, t);
+        w.hear(0.70, 0.5, 0.03, ms(2900));
+        assert!(w.bar(0.70).is_none());
+        w.hear(0.71, 0.5, 0.03, ms(3000));
+        assert!(w.bar(0.71).is_some());
+        // One that starts at the start is heard at once.
+        w.start(3, 0.1, 200.0, t);
+        w.hear(0.001, 0.5, 0.03, t);
+        assert!(w.bar(0.001).is_some());
+    }
+
+    #[test]
+    fn another_length_is_another_version() {
+        let now = Instant::now();
+        let mut w = Wave::new();
+        w.start(1, 0.0, 200.0, now);
+        play(&mut w, 0, 60);
+        w.start(1, 0.0, 20.0, now);
+        assert_eq!(w.bar(at(5)), None);
+        // The length may come late, or be the old song's at first.
+        for first in [0.0, 90.0] {
+            w.start(2, 0.0, 90.0, now);
+            w.start(1, 0.0, first, now);
+            assert_eq!(w.bar(at(5)), None);
+            w.update(0.5, 200.9, now);
+            assert!(w.bar(at(5)).is_some());
+        }
     }
 }

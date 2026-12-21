@@ -20,6 +20,7 @@ The installer upgrades in place, so updating is just running the newest setup.
   Windows media controls), and the output volume level. No audio is captured or recorded.
 - **Writes only** its own settings (`%APPDATA%\MusicNotch\settings.ini`), its own startup entry when you turn
   *Start with Windows* on, and the playing app's volume when you scroll over the notch.
+  The settings include which media apps it has seen (such as Spotify or Chrome), never what they played.
 
 ## Hardening
 

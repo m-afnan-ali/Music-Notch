@@ -24,6 +24,7 @@ use windows::{
 };
 
 use crate::{
+    clock::{Clock, Report},
     config::MAX_APPS,
     cover::{Cover, CoverRules},
 };
@@ -39,6 +40,8 @@ pub struct Track {
     /// Empty when the player doesn't say.
     pub album: String,
     pub playing: bool,
+    /// Says it's playing, but the song doesn't move: still loading.
+    pub stalled: bool,
     /// Position in seconds at the moment `at` was captured.
     pub pos: f64,
     pub dur: f64,
@@ -62,7 +65,7 @@ pub struct Track {
 impl Track {
     pub fn position(&self) -> f64 {
         let mut p = self.pos;
-        if self.playing {
+        if self.playing && !self.stalled {
             if let Some(at) = self.at {
                 p += at.elapsed().as_secs_f64();
             }
@@ -206,12 +209,13 @@ fn worker(
     let _ = mgr.SessionsChanged(&resub!());
 
     let mut sub: Option<Sub> = None;
-    let mut st = CoverRules::new(Instant::now());
+    let mut st = Rules { cover: CoverRules::new(Instant::now()), clock: Clock::default() };
     resubscribe(&mgr, &mut sub, &tx, &choice);
     refresh(&mgr, &sub, &mut st, &choice, &shared, &notify);
 
     loop {
-        let wait = st.next_check(Instant::now());
+        let wait = st.cover.next_check(Instant::now());
+        let wait = st.clock.next_check().map_or(wait, |c| wait.min(c));
         let mut handle = |m: Msg, sub: &mut Option<Sub>| match m {
             Msg::Cmd(c) => run_cmd(sub, c),
             Msg::Seek(secs) => seek(sub, secs),
@@ -224,7 +228,7 @@ fn worker(
                 choice.follow = apps;
                 resubscribe(&mgr, sub, &tx, &choice);
                 if sub.is_none() {
-                    st.clear_now();
+                    st.cover.clear_now();
                 }
             }
             Msg::Refresh => {}
@@ -346,7 +350,7 @@ fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, cho
 fn refresh(
     mgr: &Manager,
     sub: &Option<Sub>,
-    st: &mut CoverRules,
+    st: &mut Rules,
     choice: &Choice,
     shared: &Arc<Mutex<Track>>,
     notify: &dyn Fn(),
@@ -354,7 +358,7 @@ fn refresh(
     let mut new = match sub.as_ref().and_then(|s| read(&s.s, st)) {
         Some(t) => t,
         // Possibly just a moment between two songs: leave the last one up.
-        None if !st.nothing(Instant::now()) => return,
+        None if !st.cover.nothing(Instant::now()) => return,
         None => Track::default(),
     };
     for app in mgr.GetSessions().into_iter().flatten().map(|s| app_id(&s)).filter(|a| !a.is_empty()) {
@@ -369,6 +373,7 @@ fn refresh(
     let changed = cur.active != new.active
         || cur.key != new.key
         || cur.playing != new.playing
+        || cur.stalled != new.stalled
         || !cur.cover.same(&new.cover)
         || (cur.dur - new.dur).abs() > 0.5
         || (cur.position() - new.position()).abs() > 1.5
@@ -384,7 +389,13 @@ fn refresh(
     }
 }
 
-fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
+/// What has to be remembered between two looks at a player.
+struct Rules {
+    cover: CoverRules,
+    clock: Clock,
+}
+
+fn read(s: &Session, st: &mut Rules) -> Option<Track> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     // Everything here comes from whichever app or website is playing, so it is
     // untrusted: clean and cap it before it reaches layout and rendering.
@@ -402,9 +413,9 @@ fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
     let mut h = DefaultHasher::new();
     (&app, &title, &artist).hash(&mut h);
     let key = h.finish();
-    st.song(&app, key, Instant::now());
-    if st.wants_art(Instant::now()) {
-        st.offered(read_thumb(&props), Instant::now());
+    st.cover.song(&app, key, Instant::now());
+    if st.cover.wants_art(Instant::now()) {
+        st.cover.offered(read_thumb(&props), Instant::now());
     }
 
     let info = s.GetPlaybackInfo().ok();
@@ -427,18 +438,22 @@ fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
     });
     let can_seek = can(|c| c.IsPlaybackPositionEnabled());
 
-    let (mut pos, mut dur) = (0.0, 0.0);
+    let (mut pos, mut dur, mut stalled) = (0.0, 0.0, false);
     if let Ok(tl) = s.GetTimelineProperties() {
         let secs = |d: windows::Foundation::TimeSpan| d.Duration as f64 / 1e7;
         let start = tl.StartTime().map(secs).unwrap_or(0.0);
         dur = tl.EndTime().map(secs).unwrap_or(0.0) - start;
         pos = tl.Position().map(secs).unwrap_or(0.0) - start;
-        if playing && dur > 0.0 {
-            if let Ok(lu) = tl.LastUpdatedTime() {
-                let ft = unsafe { GetSystemTimePreciseAsFileTime() };
-                let now = ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64;
-                let delta = now.saturating_sub(lu.UniversalTime) as f64 / 1e7;
-                if lu.UniversalTime > 0 && (0.0..86_400.0).contains(&delta) {
+        if let Ok(lu) = tl.LastUpdatedTime() {
+            let ft = unsafe { GetSystemTimePreciseAsFileTime() };
+            let now = ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64;
+            let delta = now.saturating_sub(lu.UniversalTime) as f64 / 1e7;
+            if lu.UniversalTime > 0 && (0.0..86_400.0).contains(&delta) {
+                let now = now as f64 / 1e7;
+                let report = Report { playing, pos, updated: now - delta, now };
+                let runs = st.clock.runs(&app, key, report);
+                stalled = playing && !runs;
+                if runs && dur > 0.0 {
                     pos += delta;
                 }
             }
@@ -455,11 +470,12 @@ fn read(s: &Session, st: &mut CoverRules) -> Option<Track> {
         artist,
         album,
         playing,
+        stalled,
         pos,
         dur,
         at: Some(Instant::now()),
         key,
-        cover: st.cover(Instant::now()),
+        cover: st.cover.cover(Instant::now()),
         app,
         can_seek: can_seek && dur > 0.0,
         shuffle,

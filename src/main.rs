@@ -6,6 +6,7 @@ mod anim;
 mod apps;
 mod audio;
 mod change;
+mod clock;
 mod config;
 mod cover;
 mod fullscreen;
@@ -843,7 +844,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let done = with_app(|a| {
                 let t = a.media.shared.lock().map(|t| t.clone()).unwrap_or_default();
                 // Remember new apps for the list in Settings.
-                if t.apps.iter().fold(false, |new, id| a.cfg.see_app(id) || new) && a.snapshot.is_none() {
+                if t.apps.iter().fold(false, |new, id| a.cfg.see_app(id, &t.apps) || new) && a.snapshot.is_none() {
                     save(a);
                     if let Some(s) = &a.settings {
                         s.ui.invalidate();
@@ -1277,7 +1278,7 @@ fn snapshot(a: &mut App) {
     let mut shown_cfg = if demo { Config::default() } else { a.cfg.clone() };
     if demo {
         for (id, on) in [("Spotify.exe", true), ("Chrome", false), ("MSEdge", true)] {
-            shown_cfg.see_app(id);
+            shown_cfg.see_app(id, &[]);
             if let Some(app) = shown_cfg.apps.last_mut() {
                 app.on = on;
             }
