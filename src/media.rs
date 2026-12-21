@@ -494,7 +494,7 @@ const MAX_COVER_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Removes control characters and invisible direction overrides (which can
 /// hide or spoof text), collapses whitespace runs and caps the length.
-fn clean(s: &str, max: usize) -> String {
+pub fn clean(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max * 4));
     let mut count = 0;
     let mut last_space = true;
@@ -502,6 +502,11 @@ fn clean(s: &str, max: usize) -> String {
         let spoofing = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}');
         if c.is_control() || spoofing {
             continue;
+        }
+        if count >= max {
+            out.truncate(out.trim_end().len());
+            out.push('…');
+            break;
         }
         if c.is_whitespace() {
             if last_space {
@@ -514,10 +519,6 @@ fn clean(s: &str, max: usize) -> String {
             out.push(c);
         }
         count += 1;
-        if count >= max {
-            out.push('…');
-            break;
-        }
     }
     out.trim_end().to_string()
 }

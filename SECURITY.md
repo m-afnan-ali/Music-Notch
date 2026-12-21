@@ -15,11 +15,17 @@ The installer upgrades in place, so updating is just running the newest setup.
 ## What Music Notch does (and doesn't) do
 
 - **No network access.** It never connects to the internet and has no telemetry or auto-updater.
+  *Check for updates* only opens a page in your browser.
 - **No admin rights.** It runs as your normal user and installs per user. Nothing runs elevated.
-- **Reads only what Windows already shares**: the playing app's title, artist, cover and position (from the
+- **Reads what Windows shares**: the playing app's title, artist, cover and position (from the
   Windows media controls), and the output volume level. No audio is captured or recorded.
+- **Looks at windows and the pointer, never at what you type.** To step aside in time it checks which app is in
+  front, where windows are and Windows' list of games. While it is tucked into a strip, and until the pointer leaves
+  after that, it checks where the pointer is and whether a mouse button was pressed. At start it checks if a keyboard
+  layout needs AltGr+N. None of this is saved, except apps you choose to hide over.
 - **Writes only** its own settings (`%APPDATA%\MusicNotch\settings.ini`), its own startup entry when you turn
-  *Start with Windows* on, and the playing app's volume when you scroll over the notch.
+  *Start with Windows* on, and the playing app's volume when you scroll over the notch or click to mute (the system
+  volume if the app has none of its own).
   The settings include which media apps it has seen (such as Spotify or Chrome), never what they played.
 
 ## Hardening

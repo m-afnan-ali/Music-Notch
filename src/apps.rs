@@ -176,14 +176,9 @@ pub fn display_name(app: &str) -> String {
     shorten(&name)
 }
 
+/// Cut to fit, without characters that could make it read as something else.
 fn shorten(name: &str) -> String {
-    let mut chars = name.chars().filter(|c| !c.is_control());
-    let mut out: String = chars.by_ref().take(40).collect();
-    if chars.next().is_some() {
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
+    crate::media::clean(name, 40)
 }
 
 /// The app's icon as premultiplied BGRA pixels (`px` × `px`).
@@ -274,6 +269,7 @@ mod tests {
     #[test]
     fn long_names_show_that_they_are_cut() {
         assert_eq!(super::shorten("Spotify"), "Spotify");
+        assert_eq!(super::shorten("a\u{202E}exe.b\u{7}"), "aexe.b");
         assert_eq!(super::shorten(&"a".repeat(40)), "a".repeat(40));
         assert_eq!(super::shorten(&format!("{} bcd", "a".repeat(39))), format!("{}…", "a".repeat(39)));
     }
