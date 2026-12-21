@@ -3227,7 +3227,9 @@ impl Notch {
             2 => (r.right - cfg.x_off) as f32 - cw,
             _ => (r.left + (r.right - r.left) / 2 + cfg.x_off) as f32 - cw / 2.0,
         };
-        (x, (r.top + cfg.y_off) as f32)
+        // On a smaller screen than it was placed on, it stays at the bottom.
+        let room = (r.bottom - r.top - (COLLAPSED.1 * self.k).round() as i32).max(0);
+        (x, (r.top + cfg.y_off.clamp(0, room)) as f32)
     }
 
     pub fn lbutton_down(&mut self, x: i32, y: i32, cfg: &Config) {

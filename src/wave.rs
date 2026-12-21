@@ -61,7 +61,7 @@ impl Late {
     /// A position this close to the start can't be told from a real one.
     const START: f64 = 2.0;
     /// A song that really starts further in is listened to after this.
-    const LONGEST: Duration = Duration::from_secs(3);
+    const LONGEST: Duration = Duration::from_secs(5);
 
     fn song(&mut self, pos: f64, now: Instant) {
         self.0 = (pos > Self::START).then_some((pos, now));
@@ -317,9 +317,9 @@ mod tests {
         assert!(w.bar(0.70).is_none() && w.bar(0.001).is_some());
         // A song that really starts in the middle is heard after a moment.
         w.start(2, 140.0, 200.0, t);
-        w.hear(0.70, 0.5, 0.03, ms(2900));
+        w.hear(0.70, 0.5, 0.03, ms(4900));
         assert!(w.bar(0.70).is_none());
-        w.hear(0.71, 0.5, 0.03, ms(3000));
+        w.hear(0.71, 0.5, 0.03, ms(5000));
         assert!(w.bar(0.71).is_some());
         // One that starts at the start is heard at once.
         w.start(3, 0.1, 200.0, t);

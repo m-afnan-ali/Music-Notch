@@ -1,6 +1,6 @@
 [package]
 name = "music-notch"
-version = "2.2.0-beta.1"
+version = "2.2.0"
 edition = "2021"
 authors = ["USRNME"]
 description = "A tiny, notch-style now-playing widget for Windows"

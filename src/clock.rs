@@ -7,8 +7,15 @@
 
 use std::time::Duration;
 
-/// Standing still for this long (in reported time) means it's loading.
-const FROZEN: f64 = 0.6;
+/// Standing still for this long (in reported time) means it's loading. More
+/// than a second, since some players only report whole seconds.
+const FROZEN: f64 = 1.3;
+/// And over this many reports: one or two are no proof.
+const STILL: u32 = 3;
+/// After this much silence the song is given the benefit of the doubt.
+const GIVE_UP: f64 = 60.0;
+/// The same for a player that isn't known to report regularly.
+const GIVE_UP_SOON: f64 = 5.0;
 /// Reports at least this often count as regular...
 const OFTEN: f64 = 2.0;
 /// ...after this many in a row.
@@ -30,8 +37,11 @@ pub struct Clock {
     app: String,
     song: u64,
     last: Option<Report>,
+    /// When it was first seen playing. The report may be older than that.
+    since: f64,
     /// Reported time that passed without the song moving.
     frozen: f64,
+    still: u32,
     /// The song was seen moving since it started or was resumed.
     moved: bool,
     /// Regular reports in a row, and the usual time between them.
@@ -48,7 +58,7 @@ impl Clock {
             *self = Self { app: app.to_string(), ..Default::default() };
         }
         if self.song != song || !r.playing {
-            (self.song, self.last, self.frozen, self.moved) = (song, None, 0.0, false);
+            (self.song, self.last, self.frozen, self.still, self.moved) = (song, None, 0.0, 0, false);
         }
         if !r.playing {
             return false;
@@ -56,9 +66,12 @@ impl Clock {
         match self.last {
             Some(last) if r.updated > last.updated => {
                 let (gap, went) = (r.updated - last.updated, r.pos - last.pos);
-                if went.abs() < gap * 0.25 {
+                // Only quick reports show that a song stands still. After a long
+                // gap the same position means it started over.
+                if gap <= OFTEN && went.abs() < gap * 0.25 {
                     self.frozen += gap;
-                    if self.frozen >= FROZEN {
+                    self.still += 1;
+                    if self.stands_still() {
                         self.moved = false;
                     }
                 } else {
@@ -69,18 +82,23 @@ impl Clock {
                     }
                     self.regular = if on && gap <= OFTEN { self.regular + 1 } else { 0 };
                     self.gap = if self.regular <= 1 { gap } else { self.gap.max(gap) };
-                    (self.frozen, self.moved) = (0.0, true);
+                    (self.frozen, self.still, self.moved) = (0.0, 0, true);
                 }
                 self.last = Some(r);
             }
-            None => self.last = Some(r),
+            None => (self.last, self.since) = (Some(r), r.now),
             _ => {}
         }
+        let silent = self.last.map_or(0.0, |l| r.now - l.updated.max(self.since));
         if self.steady() {
-            self.moved && !self.quiet(r.now)
+            (self.moved && !self.quiet(r.now)) || silent > GIVE_UP
         } else {
-            self.frozen < FROZEN
+            !self.stands_still() || silent > GIVE_UP_SOON
         }
+    }
+
+    fn stands_still(&self) -> bool {
+        self.still >= STILL && self.frozen >= FROZEN
     }
 
     fn steady(&self) -> bool {
@@ -88,7 +106,7 @@ impl Clock {
     }
 
     fn patience(&self) -> f64 {
-        (self.gap * 3.0).max(1.0)
+        (self.gap * 3.0).max(2.0)
     }
 
     /// A player that reports regularly has stopped doing so.
@@ -126,7 +144,7 @@ mod tests {
         let mut c = Clock::default();
         assert!(feed(&mut c, 1, steady(100.0, 0.0, 60)).into_iter().all(|on| on));
         // Late by a few reports is still fine.
-        assert!(silent(&mut c, 1, (100.0 + 59.0 * 0.27, 59.0 * 0.27), 100.0 + 59.0 * 0.27 + 0.9));
+        assert!(silent(&mut c, 1, (100.0 + 59.0 * 0.27, 59.0 * 0.27), 100.0 + 59.0 * 0.27 + 1.9));
     }
 
     #[test]
@@ -134,7 +152,7 @@ mod tests {
         // Reports keep coming, the position stands still.
         let mut c = Clock::default();
         let loading = feed(&mut c, 1, (0..20).map(|i| (100.0 + i as f64 * 0.27, 0.0)));
-        assert!(!loading[3] && loading[3..].iter().all(|on| !on));
+        assert!(!loading[5] && loading[5..].iter().all(|on| !on));
         // Then it starts.
         assert!(feed(&mut c, 1, steady(106.0, 0.27, 5)).into_iter().all(|on| on));
     }
@@ -146,6 +164,8 @@ mod tests {
         // The next song says "playing" once and nothing more.
         assert!(!silent(&mut c, 2, (110.0, 0.0), 110.0));
         assert!(!silent(&mut c, 2, (110.0, 0.0), 140.0));
+        // But not forever: then it just doesn't report any more.
+        assert!(silent(&mut c, 2, (110.0, 0.0), 171.0));
         let on = feed(&mut c, 2, steady(140.27, 0.1, 4));
         assert!(on[1..].iter().all(|on| *on));
     }
@@ -155,7 +175,7 @@ mod tests {
         let mut c = Clock::default();
         feed(&mut c, 1, steady(100.0, 0.0, 30));
         let last = (100.0 + 29.0 * 0.27, 29.0 * 0.27);
-        assert!(!silent(&mut c, 1, last, last.0 + 1.2));
+        assert!(!silent(&mut c, 1, last, last.0 + 2.2));
         // Pressing play on a song that was paused long ago: not until it moves.
         c.runs("app", 1, Report { playing: false, pos: 7.8, updated: 108.0, now: 108.0 });
         assert!(!silent(&mut c, 1, (108.0, 7.8), 400.0));
@@ -184,6 +204,32 @@ mod tests {
         assert!(feed(&mut c, 1, [(127.83, 27.83)])[0]);
         feed(&mut c, 1, steady(128.1, 28.1, 30));
         assert!(silent(&mut c, 1, (135.93, 35.93), 200.0));
+    }
+
+    /// These all kept playing, so the clock must never stop for long.
+    #[test]
+    fn songs_that_play_do_not_freeze() {
+        // One report per start: the song repeats, or is started over.
+        let mut c = Clock::default();
+        assert!(silent(&mut c, 1, (100.0, 0.0), 100.0));
+        for t in [300.0, 301.0, 350.0, 499.0] {
+            assert!(silent(&mut c, 1, (300.0, 0.0), t));
+        }
+        assert!(silent(&mut c, 1, (360.0, 5.0), 400.0)); // back to 0:05
+                                                         // Two reports at the start, then nothing.
+        let mut c = Clock::default();
+        assert!(feed(&mut c, 1, [(100.0, 0.0), (101.0, 0.0)]).into_iter().all(|on| on));
+        assert!(silent(&mut c, 1, (101.0, 0.0), 200.0));
+        // A few at the same spot, then nothing.
+        let mut c = Clock::default();
+        feed(&mut c, 1, (0..6).map(|i| (100.0 + i as f64 * 0.5, 0.0)));
+        assert!(silent(&mut c, 1, (102.5, 0.0), 108.0));
+        // Whole seconds, reported often.
+        for step in [0.1, 0.27, 0.5] {
+            let mut c = Clock::default();
+            let whole = (0..400).map(|i| (100.0 + i as f64 * step, (i as f64 * step).floor()));
+            assert!(feed(&mut c, 1, whole).into_iter().all(|on| on), "{step}");
+        }
     }
 
     #[test]
