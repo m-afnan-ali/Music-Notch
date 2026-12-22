@@ -118,7 +118,7 @@ const TOGGLES: [(&str, &str); 11] = [
     ("Peek on track change", "Briefly shows the title of the new song"),
     ("Start with Windows", "Opens Music Notch when you sign in"),
     ("Only show my music apps", "Apps you leave out never appear on the notch"),
-    ("Tuck over maximized windows", "Shrinks to a thin strip so your tabs stay free"),
+    ("Tuck over maximized and split windows", "Shrinks to a thin strip so your tabs stay free"),
 ];
 
 /// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.

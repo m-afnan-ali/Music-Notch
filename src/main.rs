@@ -532,7 +532,7 @@ fn watch_windows(a: &mut App, suppressed: bool, active: bool) {
     }
 }
 
-/// Whether the window under the notch is maximized.
+/// Whether the window under the notch is maximized or snapped.
 fn look_under(a: &mut App) -> bool {
     let (bar, monitor) = a.notch.bar_on_screen(&a.cfg);
     a.watch.as_mut().is_some_and(|w| w.check(&bar, &monitor))

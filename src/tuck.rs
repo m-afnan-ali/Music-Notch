@@ -2,25 +2,31 @@
 //! wakes it again.
 //!
 //! The notch tucks while the first real window under its closed bar is
-//! maximized. Nothing here polls windows: hooks say when to look again, and
+//! maximized or fills one side of a split screen. Nothing here polls windows: hooks say when to look again, and
 //! only the thread that can change the answer is listened to closely. A tucked
 //! strip lets the mouse through, so the pointer is read on a timer instead.
 
 use std::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 use windows::{
-    core::BOOL,
+    core::{s, w, BOOL},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
             Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         },
-        System::Threading::GetCurrentProcessId,
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::GetCurrentProcessId,
+        },
         UI::{
             Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2},
@@ -34,7 +40,7 @@ use crate::config::Config;
 /// Wait this long after a window event before looking, so a window drag causes
 /// at most ten checks a second.
 pub const SETTLE_MS: u32 = 100;
-/// A maximized window has to stay this long before the notch tucks.
+/// A docked window has to stay this long before the notch tucks.
 const ARRIVE: Duration = Duration::from_millis(600);
 
 // ------------------------------------------------------------- window check
@@ -44,7 +50,9 @@ const ARRIVE: Duration = Duration::from_millis(600);
 struct Facts {
     /// What you see of it, without the invisible resize borders.
     rect: RECT,
-    maximized: bool,
+    /// Maximized, snapped, or as high as the screen: it stays where it is, with
+    /// its tabs or title under the notch.
+    docked: bool,
     minimized: bool,
     /// Hidden by Windows: another virtual desktop, a suspended app.
     cloaked: bool,
@@ -93,7 +101,6 @@ fn facts(hwnd: HWND) -> Option<Facts> {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let mut f = Facts {
-            maximized: IsZoomed(hwnd).as_bool(),
             minimized: IsIconic(hwnd).as_bool(),
             ours: pid == GetCurrentProcessId(),
             tool: ex.contains(WS_EX_TOOLWINDOW),
@@ -113,15 +120,35 @@ fn facts(hwnd: HWND) -> Option<Facts> {
         {
             GetWindowRect(hwnd, &mut f.rect).ok()?;
         }
-        if f.maximized {
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        f.docked = zoomed || snapped(hwnd) || (known && full_height(&f.rect, &mi.rcWork));
+        if zoomed && known {
             // Maximized windows can stick out a few pixels onto the next screen.
-            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-                f.rect = intersect(&f.rect, &mi.rcMonitor)?;
-            }
+            f.rect = intersect(&f.rect, &mi.rcMonitor)?;
         }
         Some(f)
     }
+}
+
+/// Placed on a part of the screen by Windows (Win+arrows, snap layouts). Before
+/// Windows 10 1903 it can't be asked, so the function is looked up.
+fn snapped(hwnd: HWND) -> bool {
+    type IsArranged = unsafe extern "system" fn(HWND) -> BOOL;
+    static ASK: OnceLock<Option<IsArranged>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let f = GetProcAddress(user32, s!("IsWindowArranged"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, IsArranged>(f))
+    });
+    ask.is_some_and(|f| unsafe { f(hwnd) }.as_bool())
+}
+
+/// From the top of the usable screen to its bottom, as other window managers
+/// place windows side by side.
+fn full_height(r: &RECT, work: &RECT) -> bool {
+    work.bottom > work.top && r.top <= work.top + 2 && r.bottom >= work.bottom - 2
 }
 
 /// A layered window whose overall opacity is 0.
@@ -215,7 +242,7 @@ impl ThreadHooks {
             self.tid = tid;
             self.hooks = [
                 hook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, pid, tid),
-                // Windows has no "maximized" event, only "moved". Asking for it
+                // Windows has no "maximized" or "snapped" event, only "moved". Asking for it
                 // from every app would also wake us on every mouse move.
                 hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, pid, tid),
             ];
@@ -258,7 +285,7 @@ impl Watch {
         }
     }
 
-    /// Whether the window under the closed bar is maximized. Screen pixels.
+    /// Whether the window under the closed bar is docked. Screen pixels.
     pub fn check(&mut self, bar: &RECT, monitor: &RECT) -> bool {
         // Before looking, so a change during the check causes another one.
         PENDING.store(false, Ordering::Relaxed);
@@ -281,7 +308,7 @@ impl Watch {
         } else {
             self.below.follow(pid, tid);
         }
-        found.is_some_and(|(_, f)| f.maximized)
+        found.is_some_and(|(_, f)| f.docked)
     }
 }
 
@@ -293,7 +320,7 @@ impl Drop for Watch {
     }
 }
 
-/// Tucks 600 ms after a maximized window arrives, and untucks at once.
+/// Tucks 600 ms after a docked window arrives, and untucks at once.
 #[derive(Default)]
 pub struct Cover {
     since: Option<Instant>,
@@ -483,7 +510,7 @@ mod tests {
     const STRIP: RECT = RECT { left: 860, top: 0, right: 1060, bottom: 6 };
 
     fn maxed() -> Facts {
-        Facts { rect: RECT { bottom: 1032, ..MON }, maximized: true, ..Default::default() }
+        Facts { rect: RECT { bottom: 1032, ..MON }, docked: true, ..Default::default() }
     }
 
     fn normal(left: i32, top: i32, right: i32, bottom: i32) -> Facts {
@@ -491,14 +518,28 @@ mod tests {
     }
 
     fn covered(list: &[Facts]) -> bool {
-        under(&BAR, &MON, list.iter().map(|f| ((), *f))).is_some_and(|(_, f)| f.maximized)
+        under(&BAR, &MON, list.iter().map(|f| ((), *f))).is_some_and(|(_, f)| f.docked)
     }
 
     #[test]
-    fn tucks_over_a_maximized_window_only() {
+    fn tucks_over_docked_windows_only() {
         assert!(covered(&[maxed()]));
         assert!(!covered(&[]));
-        assert!(!covered(&[normal(0, 0, 960, 1032)])); // snapped half
+        assert!(!covered(&[normal(0, 0, 960, 700)])); // a loose window at the top
+                                                      // Split screen: the notch lies over both halves, or just one.
+        let half = |l, r| Facts { docked: true, ..normal(l, 0, r, 1032) };
+        assert!(covered(&[half(0, 960), half(960, 1920)]));
+        assert!(covered(&[half(960, 1920)]));
+        assert!(!covered(&[normal(700, 10, 1300, 600), half(0, 960), half(960, 1920)]));
+    }
+
+    #[test]
+    fn full_height_windows_count_as_docked() {
+        let work = RECT { bottom: 1032, ..MON };
+        assert!(full_height(&RECT { right: 960, bottom: 1032, ..MON }, &work));
+        assert!(full_height(&RECT { top: -8, right: 960, bottom: 1040, ..MON }, &work));
+        assert!(!full_height(&RECT { top: 10, right: 960, bottom: 1032, ..MON }, &work));
+        assert!(!full_height(&RECT { right: 960, bottom: 900, ..MON }, &work));
     }
 
     #[test]
@@ -523,7 +564,7 @@ mod tests {
         ];
         for f in skipped {
             assert!(covered(&[f, maxed()]));
-            assert!(!covered(&[Facts { maximized: true, ..f }]));
+            assert!(!covered(&[Facts { docked: true, ..f }]));
         }
     }
 
@@ -560,7 +601,7 @@ mod tests {
     #[test]
     fn windows_are_watched_only_when_it_matters() {
         let mut c = Config::default();
-        assert!(wanted(&c, false, false, false)); // gone over a maximized window: has to come back
+        assert!(wanted(&c, false, false, false)); // gone over a docked window: has to come back
         assert!(!wanted(&c, true, true, true));
         c.hide_when_idle = true;
         assert!(wanted(&c, false, true, false) && wanted(&c, false, false, true));
