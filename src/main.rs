@@ -1201,6 +1201,11 @@ fn snapshot(a: &mut App) {
         unsafe { PostQuitMessage(failed as i32) };
         return;
     }
+    if std::env::args().any(|x| x == "--film") {
+        let failed = record::film(&a.gfx, &dir).is_err();
+        unsafe { PostQuitMessage(failed as i32) };
+        return;
+    }
     if std::env::args().any(|x| x == "--frames") {
         let failed = record::sequences(&a.gfx, &dir).is_err();
         unsafe { PostQuitMessage(failed as i32) };

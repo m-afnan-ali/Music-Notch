@@ -313,3 +313,134 @@ fn save(gfx: &Gfx, n: &Notch, (cx, cy, held): (f32, f32, bool), path: &str) -> R
         gfx.save_source(&bmp.cast()?, w, h, path)
     }
 }
+
+// ------------------------------------------------------------------ film
+
+/// `--film`: the notch alone, on a transparent background at 60 frames a
+/// second, for videos. The pointer isn't drawn; `<take>.json` says where it was.
+struct Take {
+    name: &'static str,
+    /// Pixels per logical pixel.
+    k: f32,
+    secs: f32,
+    /// Starts as the strip instead of the open player.
+    tucked: bool,
+    /// Where the song is at the start, in seconds.
+    pos: f64,
+    /// The pointer, in logical pixels from the stage's top left.
+    path: &'static [(f32, f32, f32)],
+    clicks: &'static [(f32, bool)],
+}
+
+const TAKES: [Take; 2] = [
+    Take {
+        name: "wake",
+        k: 3.0,
+        secs: 7.6,
+        tucked: true,
+        pos: 75.8,
+        path: &[
+            (0.0, 420.0, 330.0),
+            (1.2, 420.0, 330.0),
+            (2.2, 262.0, 21.0),
+            (3.3, 262.0, 21.0),
+            (4.1, 236.0, 3.0),
+            (5.0, 236.0, 3.0),
+            (6.2, 246.0, 74.0),
+        ],
+        clicks: &[],
+    },
+    Take {
+        name: "hero",
+        k: 4.5,
+        secs: 10.2,
+        tucked: false,
+        pos: 83.0,
+        path: &[
+            (0.0, 300.0, 100.0),
+            (0.45, 206.0, 126.0),
+            (0.8, 206.0, 126.0),
+            (3.0, 306.0, 126.0),
+            (3.4, 306.0, 126.0),
+            (4.4, 421.0, 50.0),
+        ],
+        clicks: &[(0.6, true), (3.0, false), (4.7, true), (4.8, false), (7.1, true), (7.2, false)],
+    },
+];
+
+pub fn film(gfx: &Gfx, dir: &str) -> Result<()> {
+    TAKES.iter().try_for_each(|t| take(gfx, dir, t))
+}
+
+fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
+    use std::io::Write;
+    let k = take.k;
+    let px = |v: f32| (v * k) as i32;
+    let cfg = Config { peek_on_change: false, volume_hint: 1, cover_clicks: 3, ..Default::default() };
+    let r = RECT { left: 0, top: 0, right: px(SIZE.0), bottom: px(SIZE.1) };
+    let mut n = Notch::new(HWND::default());
+    n.stage = Some(Mon { name: String::new(), rect: r, work: r, primary: false, dpi: (96.0 * k) as u32 });
+    n.reposition(&cfg);
+    n.demo(gfx, &cfg);
+    (n.track.pos, n.track.at) = (take.pos, Some(Instant::now()));
+    n.force_hover = (!take.tucked).then_some(true);
+    n.start_tuck(take.tucked, &cfg);
+    n.update_targets(&cfg);
+    n.settle();
+    n.render(gfx, &cfg);
+
+    let at = |t: f32| {
+        let i = take.path.iter().rposition(|p| p.0 <= t).unwrap_or(0);
+        let (a, b) = (take.path[i], take.path[(i + 1).min(take.path.len() - 1)]);
+        let f = if b.0 > a.0 { ease((t - a.0) / (b.0 - a.0)) } else { 0.0 };
+        (a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f)
+    };
+    // Writing happens on its own thread, so it doesn't hold up the notch.
+    let file = std::fs::File::create(format!("{dir}\\{}.raw", take.name)).map_err(|_| Error::empty())?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(120);
+    let writer = std::thread::spawn(move || {
+        let mut raw = std::io::BufWriter::with_capacity(1 << 24, file);
+        rx.into_iter().all(|f| raw.write_all(&f).is_ok()) && raw.flush().is_ok()
+    });
+    let (w, h) = (r.right as u32, r.bottom as u32);
+    let bmp = unsafe { gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)? };
+    let rt = unsafe { gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))? };
+    let (mut song, mut click, mut log) = (0, 0, Vec::new());
+    let (start, step) = (Instant::now(), Duration::from_micros(16_667));
+    for frame in 0..(take.secs * 60.0) as u32 {
+        if let Some(d) = (start + step * frame).checked_duration_since(Instant::now()) {
+            std::thread::sleep(d);
+        }
+        let t = start.elapsed().as_secs_f32();
+        let (cx, cy) = at(t);
+        let (x, y) = n.to_client(px(cx), px(cy));
+        n.mouse_move(x, y, &cfg);
+        while let Some((_, down)) = take.clicks.get(click).filter(|c| c.0 <= t) {
+            click += 1;
+            if *down {
+                n.lbutton_down(x, y, &cfg);
+            } else if n.lbutton_up(x, y, &cfg).cmd == Some(Cmd::Next) {
+                song += 1;
+                n.play_demo(gfx, &cfg, song);
+            }
+        }
+        if take.tucked {
+            n.tuck_timer(Some(Pointer { x: px(cx), y: px(cy), pressed: false }), &cfg);
+        }
+        n.tick(gfx, &cfg);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(None);
+            n.blit(&rt);
+            rt.EndDraw(None, None)?;
+            bmp.CopyPixels(std::ptr::null(), w * 4, &mut buf)?;
+        }
+        log.push(format!("[{t:.4},{cx:.2},{cy:.2}]"));
+        let _ = tx.send(buf);
+    }
+    drop(tx);
+    let _ = writer.join();
+    let json = format!("{{\"w\":{w},\"h\":{h},\"k\":{k},\"frames\":[{}]}}", log.join(","));
+    std::fs::write(format!("{dir}\\{}.json", take.name), json).map_err(|_| Error::empty())
+}
