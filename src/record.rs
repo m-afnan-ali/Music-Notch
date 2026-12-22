@@ -331,9 +331,24 @@ struct Take {
     /// The pointer, in logical pixels from the stage's top left.
     path: &'static [(f32, f32, f32)],
     clicks: &'static [(f32, bool)],
+    /// Songs that come on by themselves.
+    songs: &'static [(f32, usize)],
+    /// Volume changes, as from scrolling.
+    volume: &'static [(f32, f32)],
 }
 
-const TAKES: [Take; 2] = [
+const TAKES: [Take; 3] = [
+    Take {
+        name: "bar",
+        k: 4.5,
+        secs: 5.2,
+        covered: Some(99.0),
+        pos: 71.0,
+        path: &[(0.0, 430.0, 330.0)],
+        clicks: &[],
+        songs: &[(2.4, 1), (3.6, 2)],
+        volume: &[],
+    },
     Take {
         name: "snap",
         k: 3.0,
@@ -350,32 +365,54 @@ const TAKES: [Take; 2] = [
             (9.5, 250.0, 70.0),
         ],
         clicks: &[],
+        songs: &[],
+        volume: &[],
     },
     Take {
         name: "hero",
         k: 4.5,
-        secs: 8.4,
+        secs: 9.9,
         covered: None,
         pos: 83.0,
         path: &[
-            (0.0, 260.0, 100.0),
-            (0.3, 206.0, 126.0),
-            (0.45, 206.0, 126.0),
-            (2.0, 318.0, 126.0),
-            (2.3, 318.0, 126.0),
-            (3.2, 421.0, 50.0),
+            (0.0, 300.0, 100.0),
+            (0.45, 421.0, 50.0),
+            (0.9, 421.0, 50.0),
+            (1.55, 353.0, 50.0),
+            (1.95, 353.0, 50.0),
+            (2.35, 206.0, 126.0),
+            (2.55, 206.0, 126.0),
+            (3.45, 330.0, 126.0),
+            (3.65, 330.0, 126.0),
+            (4.6, 140.0, 126.0),
+            (4.8, 140.0, 126.0),
+            (5.3, 387.0, 50.0),
+            (6.8, 387.0, 50.0),
+            (7.2, 240.0, 78.0),
         ],
         clicks: &[
-            (0.4, true),
-            (2.0, false),
-            (3.9, true),
-            (3.98, false),
-            (4.9, true),
-            (4.98, false),
-            (5.9, true),
-            (5.98, false),
-            (6.9, true),
-            (6.98, false),
+            (0.52, true),
+            (0.6, false),
+            (1.72, true),
+            (1.8, false),
+            (2.45, true),
+            (4.7, false),
+            (5.32, true),
+            (5.4, false),
+            (6.52, true),
+            (6.6, false),
+        ],
+        songs: &[],
+        volume: &[
+            (7.35, 0.4),
+            (7.5, 0.46),
+            (7.65, 0.52),
+            (7.8, 0.58),
+            (7.95, 0.64),
+            (8.1, 0.7),
+            (8.25, 0.76),
+            (8.4, 0.82),
+            (8.55, 0.88),
         ],
     },
 ];
@@ -436,6 +473,7 @@ fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
     let bmp = unsafe { gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)? };
     let rt = unsafe { gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))? };
     let (mut song, mut click, mut covered, mut log) = (0, 0, false, Vec::new());
+    let (mut on, mut loud) = (0, 0);
     let (start, step) = (Instant::now(), Duration::from_micros(16_667));
     for frame in 0..(take.secs * 60.0) as u32 {
         if let Some(d) = (start + step * frame).checked_duration_since(Instant::now()) {
@@ -449,10 +487,27 @@ fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
             click += 1;
             if *down {
                 n.lbutton_down(x, y, &cfg);
-            } else if n.lbutton_up(x, y, &cfg).cmd == Some(Cmd::Next) {
-                song += 1;
+            } else {
+                match n.lbutton_up(x, y, &cfg).cmd {
+                    Some(Cmd::Next) => song += 1,
+                    Some(Cmd::Prev) => song += 2, // of three
+                    Some(Cmd::Toggle) => {
+                        let t = Track { stalled: false, at: Some(Instant::now()), ..n.track.clone() };
+                        n.on_media(gfx, &cfg, t);
+                        continue;
+                    }
+                    _ => continue,
+                }
                 n.play_demo(gfx, &cfg, song);
             }
+        }
+        while let Some((_, i)) = take.songs.get(on).filter(|s| s.0 <= t) {
+            on += 1;
+            n.play_demo(gfx, &cfg, *i);
+        }
+        while let Some((_, v)) = take.volume.get(loud).filter(|v| v.0 <= t) {
+            loud += 1;
+            n.show_hud(Hud::Volume(*v));
         }
         if take.covered.is_some_and(|c| t >= c) && !covered {
             covered = true;
