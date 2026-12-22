@@ -323,8 +323,9 @@ struct Take {
     /// Pixels per logical pixel.
     k: f32,
     secs: f32,
-    /// Starts as the strip instead of the open player.
-    tucked: bool,
+    /// The closed bar, with a maximized window arriving at this time. Otherwise
+    /// it is the open player.
+    covered: Option<f32>,
     /// Where the song is at the start, in seconds.
     pos: f64,
     /// The pointer, in logical pixels from the stage's top left.
@@ -334,42 +335,70 @@ struct Take {
 
 const TAKES: [Take; 2] = [
     Take {
-        name: "wake",
+        name: "snap",
         k: 3.0,
-        secs: 7.6,
-        tucked: true,
+        secs: 9.9,
+        covered: Some(4.2),
         pos: 75.8,
         path: &[
-            (0.0, 420.0, 330.0),
-            (1.2, 420.0, 330.0),
-            (2.2, 262.0, 21.0),
-            (3.3, 262.0, 21.0),
-            (4.1, 236.0, 3.0),
-            (5.0, 236.0, 3.0),
-            (6.2, 246.0, 74.0),
+            (0.0, 430.0, 330.0),
+            (5.1, 430.0, 330.0),
+            (5.85, 262.0, 21.0),
+            (6.8, 262.0, 21.0),
+            (7.75, 236.0, 3.0),
+            (8.6, 236.0, 3.0),
+            (9.5, 250.0, 70.0),
         ],
         clicks: &[],
     },
     Take {
         name: "hero",
         k: 4.5,
-        secs: 10.2,
-        tucked: false,
+        secs: 8.4,
+        covered: None,
         pos: 83.0,
         path: &[
-            (0.0, 300.0, 100.0),
+            (0.0, 260.0, 100.0),
+            (0.3, 206.0, 126.0),
             (0.45, 206.0, 126.0),
-            (0.8, 206.0, 126.0),
-            (3.0, 306.0, 126.0),
-            (3.4, 306.0, 126.0),
-            (4.4, 421.0, 50.0),
+            (2.0, 318.0, 126.0),
+            (2.3, 318.0, 126.0),
+            (3.2, 421.0, 50.0),
         ],
-        clicks: &[(0.6, true), (3.0, false), (4.7, true), (4.8, false), (7.1, true), (7.2, false)],
+        clicks: &[
+            (0.4, true),
+            (2.0, false),
+            (3.9, true),
+            (3.98, false),
+            (4.9, true),
+            (4.98, false),
+            (5.9, true),
+            (5.98, false),
+            (6.9, true),
+            (6.98, false),
+        ],
     },
 ];
 
 pub fn film(gfx: &Gfx, dir: &str) -> Result<()> {
+    apps(dir, gfx)?;
     TAKES.iter().try_for_each(|t| take(gfx, dir, t))
+}
+
+/// The Apps page with made-up apps, one more turned on in each picture.
+fn apps(dir: &str, gfx: &Gfx) -> Result<()> {
+    for on in 0..=3 {
+        let mut cfg = Config::default();
+        for id in ["Records.exe", "Radio.exe", "Mixtapes.exe", "Browser.exe"] {
+            cfg.see_app(id, &[]);
+        }
+        cfg.only_my_apps = true;
+        cfg.apps.iter_mut().take(on).for_each(|a| a.on = true);
+        let mut s = crate::settings::SettingsWin::headless(&cfg);
+        s.show_page(1);
+        s.save_png(gfx, &cfg, &format!("{dir}\\apps{on}.png"))?;
+    }
+    Ok(())
 }
 
 fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
@@ -383,8 +412,9 @@ fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
     n.reposition(&cfg);
     n.demo(gfx, &cfg);
     (n.track.pos, n.track.at) = (take.pos, Some(Instant::now()));
-    n.force_hover = (!take.tucked).then_some(true);
-    n.start_tuck(take.tucked, &cfg);
+    n.force_hover = take.covered.is_none().then_some(true);
+    n.start_tuck(false, &cfg);
+    n.skip_name_intro();
     n.update_targets(&cfg);
     n.settle();
     n.render(gfx, &cfg);
@@ -405,7 +435,7 @@ fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
     let (w, h) = (r.right as u32, r.bottom as u32);
     let bmp = unsafe { gfx.wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)? };
     let rt = unsafe { gfx.d2d.CreateWicBitmapRenderTarget(&bmp, &rt_props(true))? };
-    let (mut song, mut click, mut log) = (0, 0, Vec::new());
+    let (mut song, mut click, mut covered, mut log) = (0, 0, false, Vec::new());
     let (start, step) = (Instant::now(), Duration::from_micros(16_667));
     for frame in 0..(take.secs * 60.0) as u32 {
         if let Some(d) = (start + step * frame).checked_duration_since(Instant::now()) {
@@ -424,7 +454,11 @@ fn take(gfx: &Gfx, dir: &str, take: &Take) -> Result<()> {
                 n.play_demo(gfx, &cfg, song);
             }
         }
-        if take.tucked {
+        if take.covered.is_some_and(|c| t >= c) && !covered {
+            covered = true;
+            n.windows_changed(true, &cfg);
+        }
+        if take.covered.is_some() {
             n.tuck_timer(Some(Pointer { x: px(cx), y: px(cy), pressed: false }), &cfg);
         }
         n.tick(gfx, &cfg);
