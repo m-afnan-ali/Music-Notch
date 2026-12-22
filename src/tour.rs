@@ -756,7 +756,7 @@ impl Tour {
                 self.draw_styles(rt, gfx, b, dx, a);
             }
             if i == S_FINISH {
-                let s = "Over maximized and split windows it becomes a strip. Rest the pointer on it to get it back.";
+                let s = "Over maximized or split windows it becomes a strip. Point at it to get it back.";
                 text(rt, gfx, b, &f_body, s, rect(40.0 + dx, 340.0, W - 80.0, 26.0), SUB, a, CENTER);
                 self.draw_startup(rt, gfx, b, dx, a);
             }
