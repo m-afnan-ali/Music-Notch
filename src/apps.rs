@@ -49,6 +49,28 @@ pub fn app_names(app: &str) -> Vec<String> {
     names
 }
 
+/// Browsers offer media controls too, but a window of one isn't a music app.
+pub fn is_browser(exe: &str) -> bool {
+    const BROWSERS: [&str; 15] = [
+        "chrome",
+        "msedge",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "arc",
+        "zen",
+        "librewolf",
+        "waterfox",
+        "chromium",
+        "thorium",
+        "floorp",
+        "duckduckgo",
+        "iexplore",
+    ];
+    BROWSERS.contains(&exe)
+}
+
 /// Whether a process's exe stem belongs to one of `names`.
 pub fn matches(names: &[String], exe: &str) -> bool {
     !exe.is_empty() && names.iter().any(|n| n == exe || (n.len() >= 4 && exe.len() >= 4 && n.contains(exe)))
@@ -266,6 +288,21 @@ pub fn foreground_app() -> Option<(String, HWND)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn music_apps_are_told_from_browsers() {
+        // As `music_app_fills` in main compares them.
+        for (id, exe) in [
+            ("Spotify.exe", "spotify"),
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "spotify"),
+            ("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "applemusic"),
+        ] {
+            assert!(super::matches(&super::app_names(id), exe), "{id}");
+            assert!(!super::matches(&super::app_names(id), "explorer"));
+            assert!(!super::is_browser(exe));
+        }
+        assert!(super::is_browser("chrome") && super::is_browser("msedge"));
+    }
+
     #[test]
     fn long_names_show_that_they_are_cut() {
         assert_eq!(super::shorten("Spotify"), "Spotify");

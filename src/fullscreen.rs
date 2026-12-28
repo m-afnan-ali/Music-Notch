@@ -74,6 +74,19 @@ pub fn active_on(monitor: &RECT) -> bool {
     }
 }
 
+/// Whether a window is maximized or covers all of its screen.
+pub fn fills(hwnd: HWND, monitor: &RECT) -> bool {
+    let mut r = RECT::default();
+    unsafe {
+        IsZoomed(hwnd).as_bool()
+            || (GetWindowRect(hwnd, &mut r).is_ok()
+                && r.left <= monitor.left
+                && r.top <= monitor.top
+                && r.right >= monitor.right
+                && r.bottom >= monitor.bottom)
+    }
+}
+
 fn is_shell(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;

@@ -6,7 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- **Screen glow** reacts much more. Bass, voice and highs each have their own sections, which swell and shift color with their part of the song. To tell them apart, the app reads the sound your PC plays while the glow is on. No sound is saved or sent.
+- **Screen glow** follows the music instead of only its loudness. Six parts of the sound, from bass to highs, push the light out at their own places, which drift around the screen. To tell them apart, the app reads the sound your PC plays while the glow is on. No sound is saved or sent.
+- It carries on smoothly from one song to the next.
+
+### Added
+- **Glow around my music app**: when an app you chose on the Apps page fills the screen, the glow comes on, even if it is off otherwise. Browsers don't count. Turn it off in Settings → Screen glow.
 
 ## [2.3.0] - 2026-12-29
 

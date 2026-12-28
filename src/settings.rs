@@ -110,7 +110,7 @@ struct AppRow {
 }
 
 /// Switch labels and descriptions, by the index `toggle_value` and `main` use.
-const TOGGLES: [(&str, &str); 10] = [
+const TOGGLES: [(&str, &str); 11] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
     ("Tuck over maximized and split windows", "Shrinks to a thin strip so your tabs stay free"),
@@ -121,6 +121,7 @@ const TOGGLES: [(&str, &str); 10] = [
     ("Peek on track change", "Briefly shows the title of the new song"),
     ("Start with Windows", "Opens Music Notch when you sign in"),
     ("Only show my music apps", "Apps you leave out never appear on the notch"),
+    ("Glow around my music app", "When it fills the screen, even if the glow is off or nothing plays"),
 ];
 
 /// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.
@@ -165,7 +166,7 @@ pub struct SettingsWin {
     seg_tl: Spring,
     seg_acc: Spring,
     seg_edge: Spring,
-    tog: [Spring; 10],
+    tog: [Spring; 11],
     rows: Vec<AppRow>,
     /// How far the app list is scrolled, and where its bar was grabbed.
     scroll: f32,
@@ -187,6 +188,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
         6 => cfg.hide_fullscreen,
         7 => cfg.peek_on_change,
         9 => cfg.only_my_apps,
+        10 => cfg.app_glow,
         _ => startup,
     }
 }
@@ -194,7 +196,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
 impl SettingsWin {
     fn blank(ui: Panel<Hit>, cfg: &Config) -> Self {
         let startup = crate::config::autostart::enabled();
-        let mut tog = [Spring::new(0.0, 260.0); 10];
+        let mut tog = [Spring::new(0.0, 260.0); 11];
         for (i, t) in tog.iter_mut().enumerate() {
             let v = if toggle_value(cfg, startup, i) { 1.0 } else { 0.0 };
             t.reset(v, v);
@@ -805,8 +807,7 @@ impl SettingsWin {
     }
 
     unsafe fn page_glow(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, cfg: &Config, y: f32) {
-        let on = cfg.edge_glow != 0;
-        let rows = self.card(rt, b, y, if on { &[96.0, 52.0] } else { &[96.0] });
+        let rows = self.card(rt, b, y, &[96.0, 52.0, 64.0]);
         let r = rows[0];
         let label = D2D_RECT_F { bottom: r.top + 48.0, ..r };
         self.row_label(rt, gfx, b, label, "Light around the screen, in the cover's colors", "", CW - 40.0);
@@ -814,24 +815,29 @@ impl SettingsWin {
         let v = self.seg_edge.value;
         let seg = rect(r.left + 18.0, r.top + 48.0, CW - 36.0, 32.0);
         self.segmented(rt, gfx, b, seg, &["Off", "All around", "From the notch", "New songs only"], v, Hit::Edge);
-        if on {
-            self.row_label(rt, gfx, b, rows[1], "Strength", "", 160.0);
-            self.slider(rt, gfx, b, cfg, Sl::Edge, rows[1]);
-        }
+        self.row_label(rt, gfx, b, rows[1], "Strength", "", 160.0);
+        self.slider(rt, gfx, b, cfg, Sl::Edge, rows[1]);
+        self.switch_row(rt, gfx, b, cfg, 10, rows[2]);
         let Some(small) = self.font(|f| &f.small) else { return };
         let what = match cfg.edge_glow {
-            1 => "Along every edge. Bass, voice and highs each swell in their own places.",
-            2 => "Brightest at the notch. Bass, voice and highs each swell in their own places.",
+            1 => "Moves with the bass, voices and highs of the music, all around the screen.",
+            2 => "Moves with the bass, voices and highs of the music, brightest at the notch.",
             3 => "Runs once around the screen when a song starts, then disappears.",
             _ => "Pick a style to see it.",
         };
-        let mut y = rows[rows.len() - 1].bottom + 10.0;
-        let listens = match cfg.edge_glow {
-            1 | 2 => "For that it listens to what your PC plays. No sound is saved or sent.",
+        let app = match (cfg.app_glow, cfg.only_my_apps) {
+            (true, false) => "For the glow around your music app, choose your apps on the Apps page first.",
+            (true, true) => "Every app you turned on in Apps counts as a music app, except browsers.",
             _ => "",
         };
-        let rest = "It never blocks a click, and stays away while something is full screen.";
-        for s in [what, listens, rest].into_iter().filter(|s| !s.is_empty()) {
+        let listens = if matches!(cfg.edge_glow, 1 | 2) || (cfg.app_glow && cfg.only_my_apps) {
+            "To move with the music it listens to what your PC plays. No sound is saved or sent."
+        } else {
+            ""
+        };
+        let rest = "It never blocks a click, and stays away while anything else is full screen.";
+        let mut y = rows[2].bottom + 10.0;
+        for s in [what, app, listens, rest].into_iter().filter(|s| !s.is_empty()) {
             text(rt, gfx, b, &small, s, rect(CX + 2.0, y, CW - 4.0, 18.0), SUB, 1.0, LEAD);
             y += 20.0;
         }

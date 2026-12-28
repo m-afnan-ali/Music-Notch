@@ -26,6 +26,9 @@ pub struct Config {
     pub edge_glow: i32,
     /// How strong it is, in percent.
     pub edge_strength: i32,
+    /// Glow while one of the chosen music apps fills the screen, whatever
+    /// `edge_glow` says.
+    pub app_glow: bool,
     pub animate_bars: bool,
     pub locked: bool,
     /// Collapsed notch shows: 0 = song name, 1 = visualizer.
@@ -93,6 +96,7 @@ impl Default for Config {
             accent_cover: false,
             edge_glow: 0,
             edge_strength: 60,
+            app_glow: true,
             animate_bars: true,
             locked: false,
             idle_view: 0,
@@ -158,6 +162,7 @@ impl Config {
                 ("accent_cover", _) => c.accent_cover = b,
                 ("edge_glow", Some(n)) => c.edge_glow = if (0..=3).contains(&n) { n } else { 0 },
                 ("edge_strength", Some(n)) => c.edge_strength = n.clamp(10, 100),
+                ("app_glow", _) => c.app_glow = b,
                 ("animate_bars", _) => c.animate_bars = b,
                 ("locked", _) => c.locked = b,
                 ("idle_view", Some(n)) => c.idle_view = n.clamp(0, 1),
@@ -253,10 +258,10 @@ impl Config {
         let b = |v: bool| if v { 1 } else { 0 };
         let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
         format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nedge_glow={}\nedge_strength={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps_chosen={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nedge_glow={}\nedge_strength={}\napp_glow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps_chosen={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
             b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover),
-            self.edge_glow, self.edge_strength,
+            self.edge_glow, self.edge_strength, b(self.app_glow),
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.tuck), b(self.peek_on_change), self.hide_apps.join("|"),
             b(self.only_my_apps), b(self.apps_chosen), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
@@ -474,11 +479,12 @@ mod tests {
     fn edge_glow_is_off_until_chosen() {
         let mut c = Config::default();
         c.parse("glow=1"); // from before it existed
-        assert_eq!((c.edge_glow, c.edge_strength), (0, 60));
+        assert_eq!((c.edge_glow, c.edge_strength, c.app_glow), (0, 60, true));
+        c.app_glow = false;
         (c.edge_glow, c.edge_strength) = (3, 85);
         let mut back = Config::default();
         back.parse(&c.text());
-        assert_eq!((back.edge_glow, back.edge_strength), (3, 85));
+        assert_eq!((back.edge_glow, back.edge_strength, back.app_glow), (3, 85, false));
         back.parse("edge_glow=7\nedge_strength=900");
         assert_eq!((back.edge_glow, back.edge_strength), (0, 100));
     }

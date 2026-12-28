@@ -75,6 +75,10 @@ struct App {
     edge: edge::Edge,
     /// Something full screen is in front on the notch's screen.
     covered: bool,
+    /// One of the chosen music apps fills that screen.
+    showcase: bool,
+    /// Names the chosen apps run under, and the choice they were looked up for.
+    music_names: (Vec<String>, Vec<String>),
     settings: Option<SettingsWin>,
     tour: Option<Tour>,
     media: Media,
@@ -222,6 +226,8 @@ fn main() {
                 notch,
                 edge: edge::Edge::new(hwnd),
                 covered: false,
+                showcase: false,
+                music_names: Default::default(),
                 settings: None,
                 tour: None,
                 media,
@@ -445,6 +451,7 @@ fn apply(a: &mut App, act: Action) {
                 0 => a.cfg.expand_on_hover ^= true,
                 1 => a.cfg.hide_when_idle ^= true,
                 2 => a.cfg.tuck ^= true,
+                10 => a.cfg.app_glow ^= true,
                 3 => a.cfg.animate_bars ^= true,
                 4 => a.cfg.locked ^= true,
                 5 => a.cfg.scroll_volume ^= true,
@@ -510,6 +517,7 @@ fn apply(a: &mut App, act: Action) {
 fn check_fullscreen(a: &mut App) {
     let mon = gfx::pick_monitor(&a.cfg);
     a.covered = (a.cfg.hide_fullscreen || a.cfg.edge_glow != edge::OFF) && fullscreen::active_on(&mon.rect);
+    a.showcase = music_app_fills(a, &mon.rect);
     let mut on = a.cfg.hide_fullscreen && a.covered;
     if !on {
         if let Some((path, hwnd)) = apps::foreground_app() {
@@ -535,6 +543,26 @@ fn check_fullscreen(a: &mut App) {
     sync_edge(a);
 }
 
+/// Whether one of the apps chosen in Settings is in front and fills the screen.
+fn music_app_fills(a: &mut App, screen: &RECT) -> bool {
+    let chosen = a.cfg.followed().filter(|l| a.cfg.app_glow && !l.is_empty());
+    let (Some(chosen), Some((path, hwnd))) = (chosen, apps::foreground_app()) else { return false };
+    let monitor = gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    if monitor.is_none_or(|m| m.rect != *screen) || !fullscreen::fills(hwnd, screen) {
+        return false;
+    }
+    let Some(exe) = apps::stem_of(&path) else { return false };
+    if apps::is_browser(&exe) || a.cfg.hide_apps.contains(&format!("{exe}.exe")) {
+        return false;
+    }
+    if a.music_names.0 != chosen {
+        // Asks Windows about every app, so only when the choice changed.
+        let names = chosen.iter().flat_map(|id| apps::app_names(id)).collect();
+        a.music_names = (chosen, names);
+    }
+    apps::matches(&a.music_names.1, &exe)
+}
+
 /// Tells the glow around the screen what's going on.
 fn sync_edge(a: &mut App) {
     let scene = edge_scene(a);
@@ -546,14 +574,19 @@ fn edge_scene(a: &App) -> edge::Scene {
     let (colors, cover_due) = a.notch.cover_colors();
     let t = &a.notch.track;
     edge::Scene {
-        style: a.cfg.edge_glow,
+        style: match a.cfg.edge_glow {
+            edge::OFF | edge::SONGS if a.showcase => edge::AROUND,
+            style => style,
+        },
         strength: a.cfg.edge_strength,
         monitor,
         k: gfx::pick_monitor(&a.cfg).dpi as f32 / 96.0,
         bar,
         playing: t.active && t.playing,
-        // Never over anything full screen, also when the notch may stay there.
-        away: a.covered || a.notch.hidden || a.notch.is_suppressed(),
+        showcase: a.showcase,
+        // Never over anything else that is full screen, also when the notch may
+        // stay there.
+        away: a.notch.hidden || (!a.showcase && (a.covered || a.notch.is_suppressed())),
         song: t.key,
         cover_due,
         colors,
@@ -1272,7 +1305,7 @@ fn snapshot(a: &mut App) {
         return;
     }
     if std::env::args().any(|x| x == "--glow") {
-        glow_pictures(a, &dir);
+        glow_film(a, &dir);
         unsafe { PostQuitMessage(0) };
         return;
     }
@@ -1371,40 +1404,35 @@ fn snapshot(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
-/// `--snapshot <dir> --glow`: the light around the screen as raw 1920 x 1200
-/// BGRA pictures, without showing it.
+/// `--snapshot <dir> --glow <style>`: the light around the screen while
+/// `<dir>\\song.f32` (48 kHz mono) plays, as raw 720 x 450 BGRA pictures at 30
+/// fps in `glow.bgra`. Nothing is shown or played.
 #[cfg(feature = "dev")]
-fn glow_pictures(a: &App, dir: &str) {
-    let colors = [
-        [[0.93, 0.28, 0.52], [0.52, 0.30, 0.95], [1.0, 0.55, 0.38]],
-        [[0.10, 0.75, 0.88], [0.20, 0.88, 0.60], [0.25, 0.45, 0.95]],
-        [gfx::DEFAULT_ACCENT; 3],
-    ];
-    // Bass, voice and highs one by one, then together and in between.
-    let hits = |now: [f32; 3]| -> edge::Hits {
-        now.map(|n| std::array::from_fn(|i| if n < 0.0 { 0.0 } else { (-((n + i as f32 / 30.0) % 0.6) * 6.0).exp() }))
+fn glow_film(a: &App, dir: &str) {
+    use std::io::Write;
+    let Ok(song) = std::fs::read(format!("{dir}\\song.f32")) else { return };
+    let Ok(file) = std::fs::File::create(format!("{dir}\\glow.bgra")) else { return };
+    let mut out = std::io::BufWriter::new(file);
+    let style = std::env::args().next_back().and_then(|s| s.parse().ok()).unwrap_or(edge::AROUND);
+    let scene = edge::Scene {
+        style,
+        strength: a.cfg.edge_strength,
+        monitor: RECT { left: 0, top: 0, right: 720, bottom: 450 },
+        k: 0.5,
+        bar: RECT { left: 300, top: 0, right: 420, bottom: 19 },
+        playing: true,
+        showcase: false,
+        away: false,
+        song: 1,
+        cover_due: false,
+        colors: [[0.93, 0.28, 0.52], [0.52, 0.30, 0.95], [1.0, 0.55, 0.38]],
     };
-    for (style, t, now, c, name) in [
-        (edge::AROUND, None, [0.1, -1.0, -1.0], 0, "bass"),
-        (edge::AROUND, None, [-1.0, 0.1, -1.0], 0, "voice"),
-        (edge::AROUND, None, [-1.0, -1.0, 0.1], 0, "highs"),
-        (edge::AROUND, None, [0.1, 0.1, 0.1], 1, "all"),
-        (edge::NOTCH, None, [0.1, 0.3, 0.1], 1, "notch"),
-        (edge::AROUND, None, [-1.0, -1.0, -1.0], 0, "quiet"),
-    ] {
-        let s = edge::Scene {
-            style,
-            strength: a.cfg.edge_strength,
-            monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1200 },
-            k: 1.25,
-            bar: RECT { left: 760, top: 0, right: 1160, bottom: 48 },
-            playing: true,
-            away: false,
-            song: 1,
-            cover_due: false,
-            colors: colors[c],
-        };
-        let _ = std::fs::write(format!("{dir}\\{name}.bgra"), edge::picture(&s, t, &hits(now), 3.0));
+    let mut split = audio::Splitter::new(48_000.0);
+    let mut flow = edge::Flow::new(1);
+    for frame in song.chunks_exact(1600 * 4) {
+        frame.chunks_exact(4).for_each(|b| split.hear(f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        flow.step(std::mem::take(&mut split.loudest), 1.0 / 30.0);
+        let _ = out.write_all(&edge::picture(&scene, None, &flow));
     }
 }
 
@@ -1441,7 +1469,7 @@ fn bench(a: &mut App, dir: &str) {
     if what.starts_with("edge") {
         // A made-up beat, on strips beside the screen.
         let mut scene = edge_scene(a);
-        (scene.playing, scene.away) = (false, false);
+        (scene.playing, scene.showcase, scene.away) = (false, false, false);
         for r in [&mut scene.monitor, &mut scene.bar] {
             (r.left, r.right) = (r.left - 9000, r.right - 9000);
         }

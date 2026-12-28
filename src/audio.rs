@@ -6,7 +6,7 @@
 //!
 //! The screen glow, while it follows music, also has to tell bass from voice.
 //! `Ears` then listens to what the PC plays. Each bit of sound is boiled down to
-//! three loudness numbers on the spot and forgotten: nothing is kept, saved or
+//! six loudness numbers on the spot and forgotten: nothing is kept, saved or
 //! sent, and the microphone is never touched.
 
 use std::{
@@ -31,37 +31,43 @@ use windows::{
 
 use crate::anim::{clamp01, lerp};
 
-/// Turns the output's peak into a pulse on the beat. Most songs are loud nearly
-/// all the time, so how loud they are barely moves; what stands out is each hit
-/// against the last second or two.
-#[derive(Default)]
-pub struct Pulse {
-    lo: f32,
-    hi: f32,
-    /// The loudest it was lately: quiet parts of a song pulse less.
+/// Follows how strong one part of the music is, compared to its own loudest
+/// moments lately. Slow on purpose: it breathes with the song, and a soft
+/// passage or a weaker hit stays smaller than a strong one.
+#[derive(Clone, Copy, Default)]
+pub struct Follower {
     loud: f32,
+    /// How strong it has been over the last seconds.
+    usual: f32,
+    first: f32,
     value: f32,
 }
 
-impl Pulse {
-    /// `fall` is how fast it goes down again, per second.
-    pub fn step(&mut self, peak: f32, dt: f32, fall: f32) -> f32 {
-        let k = 1.0 - (-dt / 1.6).exp();
-        self.hi = if peak > self.hi { peak } else { lerp(self.hi, peak, k) };
-        self.lo = if peak < self.lo { peak } else { lerp(self.lo, peak, k) };
-        self.loud = peak.max(self.loud * (1.0 - dt / 20.0));
-        // A steady sound has no hits: small wobbles in it must not count as some.
-        let span = (self.hi - self.lo).max(self.hi * 0.3).max(0.004);
-        let hit = clamp01((peak - self.lo) / span).powf(1.5);
-        let to = hit * lerp(0.5, 1.0, clamp01(self.hi / self.loud.max(0.01)));
-        // Up at once, down softly.
-        self.value = if to > self.value { to } else { lerp(self.value, to, 1.0 - (-dt * fall).exp()) };
+impl Follower {
+    /// Without music: eases to a value on its own.
+    pub fn rest(&mut self, to: f32, dt: f32) -> f32 {
+        self.value = lerp(self.value, to, 1.0 - (-dt / 0.9).exp());
+        self.first = self.value;
+        self.value
+    }
+
+    pub fn step(&mut self, peak: f32, dt: f32) -> f32 {
+        self.loud = peak.max(self.loud * (1.0 - dt / 9.0));
+        let toward = |from: f32, to: f32, secs: f32| lerp(from, to, 1.0 - (-dt / secs).exp());
+        let now = clamp01(peak / self.loud.max(0.004));
+        self.usual = toward(self.usual, now, 3.0);
+        // What is always there fades into the background, what comes and goes stands out.
+        let floor = self.usual * 0.65;
+        let to = clamp01((now - floor) / (1.0 - floor)).powf(1.2);
+        // Twice softened, so it eases into every rise as well as out of it.
+        self.first = toward(self.first, to, if to > self.first { 0.07 } else { 0.42 });
+        self.value = toward(self.value, self.first, 0.13);
         self.value
     }
 }
 
-/// Bass, voice (and most melodies), highs.
-pub const BANDS: usize = 3;
+/// From the lowest bass to the highs, with voices and melodies between.
+pub const BANDS: usize = 6;
 
 /// One second-order filter (Butterworth).
 #[derive(Clone, Copy, Default)]
@@ -91,26 +97,29 @@ impl Filter {
 }
 
 /// Splits sound into the bands and keeps only the loudest moment of each.
-struct Splitter {
+pub struct Splitter {
     filters: [[Filter; 3]; BANDS],
-    loudest: [f32; BANDS],
+    pub loudest: [f32; BANDS],
 }
 
 impl Splitter {
-    fn new(rate: f32) -> Self {
+    pub fn new(rate: f32) -> Self {
         let low = |hz| Filter::new(true, hz, rate);
         let high = |hz| Filter::new(false, hz, rate);
         Splitter {
             filters: [
-                [low(130.0), low(130.0), high(25.0)],
-                [high(350.0), high(350.0), low(3000.0)],
-                [high(6000.0), high(6000.0), high(6000.0)],
+                [low(75.0), low(75.0), high(25.0)],
+                [high(95.0), low(200.0), low(200.0)],
+                [high(230.0), high(230.0), low(500.0)],
+                [high(600.0), high(600.0), low(1500.0)],
+                [high(1900.0), high(1900.0), low(5000.0)],
+                [high(6500.0), high(6500.0), high(6500.0)],
             ],
             loudest: [0.0; BANDS],
         }
     }
 
-    fn hear(&mut self, x: f32) {
+    pub fn hear(&mut self, x: f32) {
         // A broken sample must not stay in the filters.
         let x = if x.is_finite() { x.clamp(-4.0, 4.0) } else { 0.0 };
         for (band, top) in self.filters.iter_mut().zip(&mut self.loudest) {
@@ -315,31 +324,45 @@ impl Meter {
 mod tests {
     use super::*;
 
-    /// The pulse over the last beats of `peak(t)`, as lowest and highest.
-    fn range(peak: impl Fn(f32) -> f32) -> (f32, f32) {
-        let mut p = Pulse::default();
-        let all: Vec<f32> = (0..600).map(|i| p.step(peak(i as f32 / 30.0), 1.0 / 30.0, 7.0)).collect();
-        all[540..].iter().fold((1.0, 0.0), |(a, b), v| (v.min(a), v.max(b)))
+    /// A follower's value over time, for `peak(t)`.
+    fn follow(peak: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut f = Follower::default();
+        (0..600).map(|i| f.step(peak(i as f32 / 30.0), 1.0 / 30.0)).collect()
     }
 
-    /// A drum every half second over music that is loud all the time.
-    fn song(t: f32) -> f32 {
-        0.55 + 0.35 * (-(t % 0.5) * 12.0).exp()
+    fn range(v: &[f32]) -> (f32, f32) {
+        v.iter().fold((1.0, 0.0), |(a, b), v| (v.min(a), v.max(b)))
     }
 
     #[test]
-    fn pulses_on_the_beat_of_a_loud_song() {
-        let (lo, hi) = range(song);
-        assert!(hi > 0.8 && lo < 0.3, "{lo} {hi}");
-        // Just the same with the volume turned down.
-        let (lo, hi) = range(|t| song(t) * 0.1);
-        assert!(hi > 0.8 && lo < 0.3, "{lo} {hi}");
+    fn breathes_with_the_beat_at_any_volume() {
+        let song = |t: f32| (-(t % 0.5) * 9.0).exp();
+        for volume in [0.9, 0.05] {
+            let v = follow(|t| song(t) * volume);
+            let (lo, hi) = range(&v[300..]);
+            assert!(hi - lo > 0.15 && hi > 0.4, "{lo} {hi}");
+            // Never a jump: less than a tenth of the way in one frame.
+            assert!(v.windows(2).all(|w| (w[1] - w[0]).abs() < 0.1));
+        }
+    }
+
+    #[test]
+    fn a_weak_hit_stays_smaller_than_a_strong_one() {
+        let v = follow(|t| (-(t % 1.0) * 6.0).exp() * if t as i32 % 2 == 0 { 0.8 } else { 0.3 });
+        let (strong, weak) = (range(&v[540..570]).1, range(&v[575..600]).1);
+        assert!(weak < strong * 0.75, "{weak} {strong}");
+    }
+
+    #[test]
+    fn silence_stays_dark() {
+        assert_eq!(range(&follow(|_| 0.0)), (0.0, 0.0));
+        assert!(range(&follow(|_| 0.0001)).1 < 0.02);
     }
 
     #[test]
     fn tells_bass_from_voice_from_highs() {
         for rate in [44_100.0, 48_000.0, 192_000.0] {
-            for (hz, band) in [(50.0, 0), (90.0, 0), (800.0, 1), (1500.0, 1), (10_000.0, 2), (14_000.0, 2)] {
+            for (hz, band) in [(45.0, 0), (140.0, 1), (340.0, 2), (950.0, 3), (3100.0, 4), (11_000.0, 5)] {
                 let mut s = Splitter::new(rate);
                 for i in 0..rate as usize / 4 {
                     if i == rate as usize / 8 {
@@ -348,7 +371,7 @@ mod tests {
                     s.hear((i as f32 / rate * hz * std::f32::consts::TAU).sin());
                 }
                 for (b, v) in s.loudest.into_iter().enumerate() {
-                    assert!(if b == band { v > 0.6 } else { v < 0.12 }, "{hz} Hz at {rate}: {:?}", s.loudest);
+                    assert!(if b == band { v > 0.5 } else { v < 0.35 }, "{hz} Hz at {rate}: {:?}", s.loudest);
                 }
             }
         }
@@ -376,13 +399,5 @@ mod tests {
         let (mut s, at) = (Splitter::new(48_000.0), Instant::now());
         (0..480_000).for_each(|i| s.hear((i as f32 * 0.1).sin()));
         println!("10 s of sound took {:?} {:?}", at.elapsed(), s.loudest);
-    }
-
-    #[test]
-    fn stays_calm_without_a_beat() {
-        let (lo, hi) = range(|_| 0.0);
-        assert_eq!((lo, hi), (0.0, 0.0));
-        let (lo, hi) = range(|t| 0.5 + 0.01 * (t * 40.0).sin());
-        assert!(hi - lo < 0.15 && hi < 0.25, "{lo} {hi}");
     }
 }
