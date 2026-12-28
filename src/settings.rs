@@ -820,13 +820,18 @@ impl SettingsWin {
         }
         let Some(small) = self.font(|f| &f.small) else { return };
         let what = match cfg.edge_glow {
-            1 => "Glows along every edge and follows how loud the music is.",
-            2 => "Brightest at the notch, fading down the sides. Follows how loud the music is.",
+            1 => "Along every edge. Bass, voice and highs each swell in their own places.",
+            2 => "Brightest at the notch. Bass, voice and highs each swell in their own places.",
             3 => "Runs once around the screen when a song starts, then disappears.",
             _ => "Pick a style to see it.",
         };
         let mut y = rows[rows.len() - 1].bottom + 10.0;
-        for s in [what, "It never blocks a click, and stays away while something is full screen."] {
+        let listens = match cfg.edge_glow {
+            1 | 2 => "For that it listens to what your PC plays. No sound is saved or sent.",
+            _ => "",
+        };
+        let rest = "It never blocks a click, and stays away while something is full screen.";
+        for s in [what, listens, rest].into_iter().filter(|s| !s.is_empty()) {
             text(rt, gfx, b, &small, s, rect(CX + 2.0, y, CW - 4.0, 18.0), SUB, 1.0, LEAD);
             y += 20.0;
         }

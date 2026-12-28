@@ -537,10 +537,15 @@ fn check_fullscreen(a: &mut App) {
 
 /// Tells the glow around the screen what's going on.
 fn sync_edge(a: &mut App) {
+    let scene = edge_scene(a);
+    a.edge.sync(scene);
+}
+
+fn edge_scene(a: &App) -> edge::Scene {
     let (bar, monitor) = a.notch.bar_on_screen(&a.cfg);
     let (colors, cover_due) = a.notch.cover_colors();
     let t = &a.notch.track;
-    a.edge.sync(edge::Scene {
+    edge::Scene {
         style: a.cfg.edge_glow,
         strength: a.cfg.edge_strength,
         monitor,
@@ -552,7 +557,7 @@ fn sync_edge(a: &mut App) {
         song: t.key,
         cover_due,
         colors,
-    });
+    }
 }
 
 /// Starts or stops watching the windows under the notch. Stopping always
@@ -1375,16 +1380,17 @@ fn glow_pictures(a: &App, dir: &str) {
         [[0.10, 0.75, 0.88], [0.20, 0.88, 0.60], [0.25, 0.45, 0.95]],
         [gfx::DEFAULT_ACCENT; 3],
     ];
-    for (style, t, level, c, name) in [
-        (edge::AROUND, None, 0.0, 0, "around-quiet"),
-        (edge::AROUND, None, 1.0, 0, "around-loud"),
-        (edge::AROUND, None, 1.0, 2, "around-grey"),
-        (edge::NOTCH, None, 0.0, 1, "notch-quiet"),
-        (edge::NOTCH, None, 1.0, 1, "notch-loud"),
-        (edge::SONGS, Some(0.15), 0.0, 0, "song-1"),
-        (edge::SONGS, Some(0.35), 0.0, 0, "song-2"),
-        (edge::SONGS, Some(0.6), 0.0, 0, "song-3"),
-        (edge::SONGS, Some(1.2), 0.0, 0, "song-4"),
+    // Bass, voice and highs one by one, then together and in between.
+    let hits = |now: [f32; 3]| -> edge::Hits {
+        now.map(|n| std::array::from_fn(|i| if n < 0.0 { 0.0 } else { (-((n + i as f32 / 30.0) % 0.6) * 6.0).exp() }))
+    };
+    for (style, t, now, c, name) in [
+        (edge::AROUND, None, [0.1, -1.0, -1.0], 0, "bass"),
+        (edge::AROUND, None, [-1.0, 0.1, -1.0], 0, "voice"),
+        (edge::AROUND, None, [-1.0, -1.0, 0.1], 0, "highs"),
+        (edge::AROUND, None, [0.1, 0.1, 0.1], 1, "all"),
+        (edge::NOTCH, None, [0.1, 0.3, 0.1], 1, "notch"),
+        (edge::AROUND, None, [-1.0, -1.0, -1.0], 0, "quiet"),
     ] {
         let s = edge::Scene {
             style,
@@ -1398,7 +1404,7 @@ fn glow_pictures(a: &App, dir: &str) {
             cover_due: false,
             colors: colors[c],
         };
-        let _ = std::fs::write(format!("{dir}\\{name}.bgra"), edge::picture(&s, t, level));
+        let _ = std::fs::write(format!("{dir}\\{name}.bgra"), edge::picture(&s, t, &hits(now), 3.0));
     }
 }
 
@@ -1420,8 +1426,7 @@ fn bench(a: &mut App, dir: &str) {
     let timeline = what.parse().unwrap_or(0);
     a.cfg = Config { x_off: -9000, timeline, ..Default::default() };
     if let Some(style) = what.strip_prefix("edge") {
-        // This one has to be on the screen: that's where its cost is.
-        a.cfg = Config { edge_glow: style.parse().unwrap_or(0), ..Default::default() };
+        a.cfg = Config { x_off: -9000, edge_glow: style.parse().unwrap_or(0), ..Default::default() };
     }
     a.notch.reposition(&a.cfg);
     a.notch.demo(&a.gfx, &a.cfg);
@@ -1434,7 +1439,14 @@ fn bench(a: &mut App, dir: &str) {
     }
     a.notch.update_targets(&a.cfg);
     if what.starts_with("edge") {
-        sync_edge(a);
+        // A made-up beat, on strips beside the screen.
+        let mut scene = edge_scene(a);
+        (scene.playing, scene.away) = (false, false);
+        for r in [&mut scene.monitor, &mut scene.bar] {
+            (r.left, r.right) = (r.left - 9000, r.right - 9000);
+        }
+        a.edge.sync(scene);
+        a.edge.sample();
     }
     let mut longest = 0.0f64;
     let mut run = |a: &mut App, secs| {
@@ -1463,8 +1475,8 @@ fn bench(a: &mut App, dir: &str) {
     };
     run(a, 3); // opening, colors and memory settle first
     let (before, at) = (cpu_ms(), Instant::now());
-    let frames = if what == "edge3" {
-        // Five new songs in a row.
+    let frames = if what.starts_with("edge") {
+        // Keeps the beat going, or five new songs in a row.
         (0..5).fold(0, |n, _| {
             a.edge.sample();
             n + run(a, 3)

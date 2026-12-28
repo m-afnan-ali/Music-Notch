@@ -18,7 +18,10 @@ The installer upgrades in place, so updating is just running the newest setup.
   *Check for updates* only opens a page in your browser.
 - **No admin rights.** It runs as your normal user and installs per user. Nothing runs elevated.
 - **Reads what Windows shares**: the playing app's title, artist, cover and position (from the
-  Windows media controls), and the output volume level. No audio is captured or recorded.
+  Windows media controls), and the output volume level.
+- **Listens only for the screen glow, which is off by default.** While *All around* or *From the notch* follows music,
+  it reads the sound your PC plays to tell bass, voice and highs apart. That happens in memory and leaves three
+  loudness numbers. No sound is saved or sent, and the microphone is never used.
 - **Looks at windows and the pointer, never at what you type.** To step aside in time it checks which app is in
   front, where windows are and Windows' list of games. While it is tucked into a strip, and until the pointer leaves
   after that, it checks where the pointer is and whether a mouse button was pressed. At start it checks if a keyboard

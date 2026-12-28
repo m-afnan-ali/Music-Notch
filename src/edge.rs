@@ -1,13 +1,13 @@
-//! The edge glow: light in the cover's colors around the screen the notch is on.
+//! The screen glow: light in the cover's colors around the screen the notch is on.
 //!
-//! Four click-through strips along the screen's edges. To stay cheap, the
-//! picture on a strip only changes slowly (the colors drift, one strip per
-//! frame), and the music only moves the strips' overall opacity, which Windows
-//! applies without a new picture. Like the visualizer, it knows nothing but how
-//! loud the PC is right now. Nothing here exists until the glow has something
-//! to show, and all of it goes away again when the music stops.
+//! Four click-through strips along the screen's edges show one seamless light.
+//! Along the way round it, sections for the bass, the voice and the highs of the
+//! music blend into each other. A hit swells its section from the middle outward
+//! and moves its color. The light has one height per column (or row, at the
+//! sides), so a frame costs little. Nothing here exists until the glow has
+//! something to show, and all of it goes away again when the music stops.
 
-use std::{ptr::null_mut, sync::atomic::Ordering, thread::JoinHandle, time::Instant};
+use std::{f32::consts::TAU, ptr::null_mut, sync::atomic::Ordering, time::Instant};
 
 use windows::{
     core::*, Win32::Foundation::*, Win32::Graphics::Gdi::*, Win32::System::LibraryLoader::GetModuleHandleW,
@@ -16,7 +16,7 @@ use windows::{
 
 use crate::{
     anim::{clamp01, ease, lerp, reduced},
-    audio::Meter,
+    audio::{Ears, Meter, Pulse, BANDS},
     notch::FrameClock,
 };
 
@@ -37,12 +37,14 @@ const FADE_SECS: f32 = 1.2;
 /// The cover often arrives a moment after the song. Its colors are worth
 /// waiting for, but not for long.
 const COVER_WAIT: f32 = 1.5;
-/// How bright the glow stays when the music is quiet, of its full light.
-const QUIET: f32 = 0.42;
-/// One trip of the colors around the screen.
-const DRIFT_SECS: f32 = 36.0;
-/// One strip gets a new picture every this many frames.
-const REST: usize = 3;
+/// A hit swells outward from the middle of its section, this far per frame (in
+/// logical pixels).
+const SWELL: f32 = 45.0;
+/// How many frames of hits are remembered, newest first.
+pub const HITS: usize = 16;
+pub type Hits = [[f32; HITS]; BANDS];
+/// How fast bass, voice and highs go down again.
+const FALL: [f32; BANDS] = [5.5, 5.0, 8.0];
 
 /// What the glow should be showing, from the app's state.
 #[derive(Clone, PartialEq)]
@@ -70,16 +72,17 @@ pub struct Edge {
     clock: Option<std::sync::Arc<FrameClock>>,
     strips: Vec<Strip>,
     stale: bool,
-    /// Works out the light on the strips, so the notch doesn't have to wait.
-    maps: Option<JoinHandle<Vec<Map>>>,
+    field: Option<Field>,
+    hits: Hits,
+    sway: f32,
+    /// Only while the glow follows music.
+    ears: Option<Ears>,
     meter: Meter,
+    pulses: [Pulse; BANDS],
     last: Instant,
-    /// How far the glow has faded in, how loud it is, and the colors' way.
+    /// How far the glow has faded in.
     shown: f32,
-    level: f32,
-    drift: f32,
     colors: [[f32; 3]; 3],
-    next: usize,
     /// The song that last had its light, one waiting for its turn, and the
     /// light that is running now.
     seen: Option<u64>,
@@ -97,14 +100,15 @@ impl Edge {
             clock: None,
             strips: Vec::new(),
             stale: true,
-            maps: None,
+            field: None,
+            hits: [[0.0; HITS]; BANDS],
+            sway: 0.0,
+            ears: None,
             meter: Meter::new(),
+            pulses: Default::default(),
             last: Instant::now(),
             shown: 0.0,
-            level: 0.0,
-            drift: 0.0,
             colors: [[1.0; 3]; 3],
-            next: 0,
             seen: None,
             waiting: None,
             run: None,
@@ -119,9 +123,7 @@ impl Edge {
         }
         let place = |s: &Scene| (s.style, s.strength, s.monitor, s.bar.left + s.bar.right, s.bar.top);
         if self.scene.as_ref().is_some_and(|old| place(old) != place(&s) || old.k != s.k) {
-            // The old picture stays until the new one is ready.
             self.stale = true;
-            self.maps = None;
         }
         let now = Instant::now();
         if s.playing && self.seen != Some(s.song) {
@@ -183,25 +185,12 @@ impl Edge {
             return self.stop(); // at once: never over a game
         }
         let now = Instant::now();
-        let mut fresh = false;
+        // Dropped at the end, once the new strips show.
+        let mut old = Vec::new();
         if self.stale && s.style != OFF {
-            let maps = self.maps.get_or_insert_with(|| {
-                let f = Field::new(&s);
-                std::thread::spawn(move || f.maps())
-            });
-            if maps.is_finished() {
-                let maps = self.maps.take().and_then(|m| m.join().ok()).unwrap_or_default();
-                if self.strips.is_empty() {
-                    self.last = now;
-                }
-                self.strips = maps.into_iter().filter_map(|m| Strip::new(m, &s, self.notch)).collect();
-                (self.stale, fresh) = (false, true);
-                if self.run.is_some() {
-                    self.run = Some(now); // the light starts once it can be seen
-                }
-            } else if self.strips.is_empty() {
-                return;
-            }
+            let field = Field::new(&s);
+            old = std::mem::replace(&mut self.strips, strips(&field, &s, self.notch));
+            (self.field, self.stale) = (Some(field), false);
         }
         let dt = secs(now, self.last).min(0.1);
         self.last = now;
@@ -219,6 +208,9 @@ impl Edge {
             return self.stop(); // it has faded out by itself
         }
         let on = self.wanted(now);
+        if !on || s.style == SONGS || reduced() {
+            self.ears = None; // nobody needs them
+        }
         // A newer song is waiting: the old light makes room.
         let hurry = self.waiting.is_some() && self.run.is_some();
         let step = dt / if hurry { 0.2 } else { 0.6 };
@@ -241,37 +233,40 @@ impl Edge {
             *c += (to - *c) * ka;
         }
         let still = reduced();
-        if !still {
-            self.drift = (self.drift + dt / DRIFT_SECS).fract();
-        }
-        let opacity = if let Some(t) = run {
-            1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS))
+        let (look, opacity) = if let Some(t) = run {
+            let front = if still { RUN_SECS } else { t };
+            (Look::Run(front), 1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS)))
         } else if still {
-            0.6
+            (Look::Still, 0.7)
         } else {
-            let to = if s.playing { self.meter.level().unwrap_or(0.5) } else { 0.6 };
-            let k = if to > self.level { 14.0 } else { 5.0 };
-            self.level += (to - self.level) * (1.0 - (-dt * k).exp());
-            lerp(QUIET, 1.0, self.level)
+            let hits: [f32; BANDS] = if let Some(at) = self.sample.filter(|_| !s.playing) {
+                // A made-up song: bass and voice in turn, highs twice as often.
+                let t = secs(now, at);
+                [(t, 0.6), (t + 0.3, 0.6), (t, 0.3)].map(|(t, beat)| (-(t % beat) * 6.0).exp())
+            } else {
+                // Without ears, every section follows how loud it is.
+                let ears = self.ears.get_or_insert_with(Ears::open);
+                let heard = ears.bands().unwrap_or_else(|| [self.meter.peak().unwrap_or(0.0); BANDS]);
+                std::array::from_fn(|i| self.pulses[i].step(heard[i], dt, FALL[i]))
+            };
+            for (all, hit) in self.hits.iter_mut().zip(hits) {
+                all.copy_within(..HITS - 1, 1);
+                all[0] = hit;
+            }
+            self.sway += dt;
+            (Look::Music(&self.hits, self.sway), 1.0)
         };
         let alpha = (opacity * ease(self.shown) * strength(&s) * 255.0).round() as u8;
-
-        let ink = ink(&self.colors);
-        let turn = (self.drift * INK as f32) as usize;
-        // Only while the light runs does a whole new picture show every frame.
-        let running = run.filter(|t| *t < RUN_SECS + 0.05 && !still);
-        let env = run.map(|t| envelope(if still { RUN_SECS } else { t }, s.k, &s.monitor));
-        // The drift is so slow that a strip needs a new picture only now and then.
-        self.next = (self.next + 1) % (self.strips.len() * REST).max(1);
-        for (i, strip) in self.strips.iter_mut().enumerate() {
-            if self.stale {
-                // Made for another style: only its opacity still follows.
-            } else if fresh || running.is_some() || i * REST == self.next {
-                strip.paint(&ink, turn, env.as_deref());
+        if let Some(field) = &mut self.field {
+            let ink = ink(&self.colors);
+            field.light(&look, &ink);
+            for strip in &mut self.strips {
+                strip.paint(field, &ink);
+                strip.show(self.notch, alpha);
             }
-            strip.show(self.notch, alpha);
         }
-        clock.set(if running.is_some() { 1 } else { 2 });
+        drop(old);
+        clock.set(if run.is_some_and(|t| t < RUN_SECS + 0.05 && !still) { 1 } else { 2 });
     }
 
     fn stop(&mut self) {
@@ -279,10 +274,12 @@ impl Edge {
             c.set(0);
         }
         self.strips.clear(); // windows and pictures
-        self.maps = None;
+        self.field = None;
         self.stale = true;
+        self.hits = [[0.0; HITS]; BANDS];
         self.shown = 0.0;
-        self.level = 0.0;
+        self.ears = None;
+        self.pulses = Default::default();
         self.run = None;
         self.sample = None;
     }
@@ -330,163 +327,248 @@ fn ink(c: &[[f32; 3]; 3]) -> Vec<[u32; 3]> {
         .collect()
 }
 
-/// How far the light of a new song has come at `t`, by the distance from the
-/// notch (in steps of 4 pixels).
-fn envelope(t: f32, k: f32, m: &RECT) -> Vec<u32> {
-    let far = longest(m) as f32;
-    let soft = 420.0 * k;
-    let p = clamp01(t / RUN_SECS);
-    let front = (1.0 - (1.0 - p).powf(2.4)) * (far + soft);
-    let calm = clamp01((p - 0.7) / 0.3);
-    (0..=longest(m) as usize / 4 + 1)
-        .map(|i| {
-            let d = front - i as f32 * 4.0;
-            let lit = ease(clamp01(d / soft));
-            let head = (-((d - soft * 0.7) / (soft * 0.6)).powi(2)).exp() * (1.0 - calm);
-            (lit * (0.64 + 0.36 * head) * 256.0) as u32
-        })
-        .collect()
+/// What moves the light.
+enum Look<'a> {
+    /// The music: recent hits, and a clock for the slow wave under them.
+    Music(&'a Hits, f32),
+    /// An even light, for when Windows is set to show no animation.
+    Still,
+    /// A new song's light, this many seconds into its run.
+    Run(f32),
 }
 
-/// The longest way from the notch to the far side of the screen.
-fn longest(m: &RECT) -> i32 {
-    (m.right - m.left) * 2 + (m.bottom - m.top)
+/// The light across an edge, by how far in it is. The last one is dark.
+fn profile() -> [u32; 257] {
+    std::array::from_fn(|i| {
+        let u = i as f32 / 256.0;
+        // Bright at the edge, but wide enough that its height shows.
+        let v = (1.0 - u).powi(3) * 0.5 + (1.0 - ease(u)) * 0.5;
+        (v * 65_280.0) as u32
+    })
 }
 
-/// The light across an edge, `u` of the way in: 1 at the edge, 0 at the end.
-fn falloff(u: f32) -> f32 {
-    (1.0 - clamp01(u)).powi(3)
+/// One column at the top or bottom, or one row at a side.
+#[derive(Clone, Copy, Default)]
+struct Line {
+    /// Way from the notch along the edges, in cells.
+    way: f32,
+    /// How much it follows each band, and how many frames later than the middle
+    /// of that band's section.
+    follow: [f32; BANDS],
+    late: [f32; BANDS],
+    /// This frame: 256 over the height (as a fraction), how bright, and where in
+    /// the colors.
+    slope: u32,
+    gain: u32,
+    hue: u32,
+    color: [u32; 3],
 }
 
-/// Where everything is on one screen, in pixels from its top left.
+/// The light on one screen. Worked out in cells, which are as big as a logical
+/// pixel can be without the soft light showing it.
 struct Field {
+    cell: i32,
     w: i32,
     h: i32,
-    /// How far the light reaches in.
+    /// How far the light can reach in.
     deep: i32,
-    /// The middle of the notch, and whether it sits in the lower half.
-    x: f32,
-    flip: bool,
     style: i32,
+    /// Cells per logical pixel.
     k: f32,
+    /// Top, bottom, left, right, and how far in each is lit this frame.
+    edges: [Vec<Line>; 4],
+    lit: [i32; 4],
+    /// The way after which the sections repeat, in cells.
+    period: f32,
+    profile: [u32; 257],
 }
 
 impl Field {
     fn new(s: &Scene) -> Self {
         let m = &s.monitor;
-        let (w, h) = (m.right - m.left, m.bottom - m.top);
-        let deep = lerp(56.0, 116.0, s.strength as f32 / 100.0) * if s.style == NOTCH { 1.6 } else { 1.0 };
+        let cell = (s.k as i32).clamp(1, 3);
+        let (w, h) = ((m.right - m.left + cell - 1) / cell, (m.bottom - m.top + cell - 1) / cell);
+        let k = s.k / cell as f32;
+        let deep = lerp(64.0, 180.0, s.strength as f32 / 100.0);
+        let deep = ((deep * k) as i32).clamp(1, (w.min(h) / 3).max(1));
+        // The middle of the notch, and whether it sits in the lower half.
+        let x0 = (((s.bar.left + s.bar.right) / 2 - m.left) / cell).clamp(0, w) as f32;
+        let flip = (s.bar.top + s.bar.bottom) / 2 > (m.top + m.bottom) / 2;
+        let (fw, fh) = (w as f32, h as f32);
+        // Bass sits at the notch, half way down the sides and across from it;
+        // voice and highs lie between. At any size, so the far side fits too.
+        let period = (fw + fh) / 2.0;
+        let line = |way: f32| {
+            let off = |b: usize| (way / period - b as f32 / BANDS as f32 + 0.5).rem_euclid(1.0) - 0.5;
+            Line {
+                way,
+                follow: std::array::from_fn(|b| (0.5 + 0.5 * (off(b) * TAU).cos()).powi(2)),
+                late: std::array::from_fn(|b| off(b).abs() * period / (SWELL * k)),
+                ..Default::default()
+            }
+        };
+        // Rounded where the two ways meet, so the light has no corner there.
+        let round = |d: f32| (d * d + (60.0 * k).powi(2)).sqrt() - 60.0 * k;
+        let near = |x: f32| round(x - x0);
+        let far = |x: f32| fw + fh - round(x - (fw - x0));
+        let across =
+            |f: &dyn Fn(f32) -> f32| -> Vec<Line> { (0..w).map(|x| x as f32 + 0.5).map(|x| line(f(x))).collect() };
+        let down = |start: f32| -> Vec<Line> {
+            let way = |y: f32| start + if flip { fh - y } else { y };
+            (0..h).map(|y| y as f32 + 0.5).map(|y| line(way(y))).collect()
+        };
+        let (top, bottom) = if flip { (across(&far), across(&near)) } else { (across(&near), across(&far)) };
         Field {
+            cell,
             w,
             h,
-            deep: ((deep * s.k) as i32).clamp(1, (w.min(h) / 3).max(1)),
-            x: ((s.bar.left + s.bar.right) / 2 - m.left).clamp(0, w) as f32,
-            flip: (s.bar.top + s.bar.bottom) / 2 > (m.top + m.bottom) / 2,
+            deep,
             style: s.style,
-            k: s.k,
+            k,
+            edges: [top, bottom, down(x0), down(fw - x0)],
+            lit: [deep; 4],
+            period,
+            profile: profile(),
         }
     }
 
-    /// Distance from the notch along the edges.
-    fn way(&self, x: f32, y: f32) -> f32 {
-        let (w, h, deep) = (self.w as f32, self.h as f32, self.deep as f32);
-        let near = (x - self.x).abs() + y;
-        let into = clamp01((y - (h - deep)) / deep);
-        if into == 0.0 {
-            return near;
-        }
-        // Along the far edge the light comes from both corners.
-        let far = (self.x + h + x).min((w - self.x) + h + (w - x));
-        let side = clamp01(x.min(w - x) / deep);
-        lerp(near, far, 1.0 - (1.0 - ease(into)) * (1.0 - side * side))
-    }
-
-    /// How bright a pixel is, 0 to 1, and its way from the notch.
-    fn at(&self, px: i32, py: i32) -> (f32, f32) {
-        let x = px as f32 + 0.5;
-        let y = if self.flip { self.h - 1 - py } else { py } as f32 + 0.5;
-        let deep = self.deep as f32;
-        let way = self.way(x, y);
-        let (f, deep) = if self.style == NOTCH {
-            let f = (-(way / (1150.0 * self.k)).powi(2)).exp();
-            (f, deep * lerp(0.3, 1.0, f))
-        } else {
-            (1.0, deep)
+    /// Sets the light of every line for this frame.
+    fn light(&mut self, look: &Look, ink: &[[u32; 3]]) {
+        let (deep, k, longest) = (self.deep as f32, self.k, (self.w * 2 + self.h) as f32);
+        let period = self.period;
+        let run = |t: f32, way: f32| {
+            let soft = 420.0 * k;
+            let p = clamp01(t / RUN_SECS);
+            let d = (1.0 - (1.0 - p).powf(2.4)) * (longest + soft) - way;
+            let head = (-((d - soft * 0.7) / (soft * 0.6)).powi(2)).exp() * (1.0 - clamp01((p - 0.7) / 0.3));
+            ease(clamp01(d / soft)) * (0.64 + 0.36 * head)
         };
-        let sides = 1.0 - falloff(x.min(self.w as f32 - x) / deep);
-        let ends = 1.0 - falloff(y.min(self.h as f32 - y) / deep);
-        ((1.0 - sides * ends) * f, way)
+        let notch = self.style == NOTCH;
+        let share = |way: f32| if notch { reach_of_notch(way / k) } else { 1.0 };
+        for (lines, lit) in self.edges.iter_mut().zip(&mut self.lit) {
+            let mut tallest = 0.0f32;
+            for l in lines {
+                let (height, gain, lean) = match look {
+                    Look::Music(hits, sway) => {
+                        let v: f32 = (0..BANDS).map(|b| l.follow[b] * past(&hits[b], l.late[b])).sum();
+                        // A slow wave keeps the light from ever standing still.
+                        let wave = 0.5 + 0.5 * (l.way / k / 150.0 - sway * 1.6).sin();
+                        let v = clamp01(v * (0.85 + 0.15 * wave));
+                        (lerp(0.2 + 0.1 * wave, 1.0, v), lerp(0.3, 1.0, v), v)
+                    }
+                    Look::Still => (0.8, 1.0, 0.0),
+                    Look::Run(t) => (0.8, run(*t, l.way), 0.0),
+                };
+                let share = share(l.way);
+                let height = (deep * height * lerp(0.3, 1.0, share)).max(1.0);
+                l.slope = (65_536.0 / height) as u32;
+                l.gain = (gain * share * 256.0) as u32;
+                // Every section has its color; a hit moves it toward the next one.
+                l.hue = ((l.way / period + lean * 0.22) * INK as f32) as u32;
+                l.color = ink[l.hue as usize & (INK - 1)];
+                if l.gain > 0 {
+                    tallest = tallest.max(height);
+                }
+            }
+            *lit = (tallest.ceil() as i32 + 1).min(self.deep);
+        }
     }
 
-    /// The strips: along the top, the bottom, and the sides between them.
+    /// The light one line gives `d` cells in, 0 to 65280.
+    fn give(&self, l: &Line, d: i32) -> u32 {
+        let u = ((d as u32 * 2 + 1) * l.slope) >> 9;
+        (self.profile[u.min(256) as usize] * l.gain) >> 8
+    }
+
+    /// Which of two facing edges can light a cell this far along, and how far in
+    /// from that edge it is.
+    fn reach(&self, at: i32, len: i32, first: usize) -> Option<(usize, i32)> {
+        [(first, at), (first + 1, len - 1 - at)].into_iter().find(|(e, d)| *d < self.lit[*e])
+    }
+
+    /// The strips in cells: along the top, the sides between, the bottom.
     fn rects(&self) -> [(i32, i32, i32, i32); 4] {
         let (w, h, d) = (self.w, self.h, self.deep);
         [(0, 0, w, d), (0, d, d, h - 2 * d), (w - d, d, d, h - 2 * d), (0, h - d, w, d)]
     }
-}
 
-/// The light on one strip.
-struct Map {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    /// Brightness of every pixel, and for a new song its way from the notch.
-    light: Vec<u16>,
-    way: Vec<u16>,
-    /// Where each column and row starts in the colors.
-    cols: Vec<usize>,
-    rows: Vec<usize>,
-}
+    /// Whether any light gets to a strip at all.
+    fn lit(&self, (_, y, w, h): (i32, i32, i32, i32)) -> bool {
+        let lines = match w == self.w {
+            true => &self.edges[if y == 0 { 0 } else { 1 }][..],
+            false => &self.edges[2][y as usize..(y + h) as usize],
+        };
+        self.style != NOTCH || lines.iter().any(|l| reach_of_notch(l.way / self.k) > 0.01)
+    }
 
-impl Field {
-    fn maps(&self) -> Vec<Map> {
-        // Half the colors across, half down: no seam anywhere on the way round.
-        let share = |i: i32, of: i32| (i as f32 / of as f32 * INK as f32 / 2.0) as usize;
-        let mut out = Vec::new();
-        for (x, y, w, h) in self.rects() {
-            if w <= 0 || h <= 0 {
+    /// Paints the part of the screen from `at` on, `w` pixels wide.
+    fn paint(&self, out: &mut [u32], at: (i32, i32), w: usize, ink: &[[u32; 3]], grain: &[u8]) {
+        // `at` always lies on a cell.
+        let first = at.0 / self.cell;
+        let mut cells = vec![0u32; w.div_ceil(self.cell as usize)];
+        // Where the light of the left edge ends and that of the right one starts.
+        let (left, right) = (self.lit[2] - first, self.w - self.lit[3] - first);
+        let inside = |x: i32| x.clamp(0, cells.len() as i32) as usize;
+        let (left, right) = (inside(left), inside(right.max(left)));
+        let mut last = -1;
+        for y in 0..out.len() / w {
+            let cy = (at.1 + y as i32) / self.cell;
+            let (done, rest) = out.split_at_mut(y * w);
+            let row = &mut rest[..w];
+            if cy == last {
+                row.copy_from_slice(&done[(y - 1) * w..]);
                 continue;
             }
-            let n = w as usize * h as usize;
-            let songs = self.style == SONGS;
-            let (mut light, mut way) = (Vec::with_capacity(n), Vec::with_capacity(if songs { n } else { 0 }));
-            for py in y..y + h {
-                for px in x..x + w {
-                    let (l, d) = self.at(px, py);
-                    light.push((l * 65_280.0) as u16);
-                    if songs {
-                        way.push((d / 4.0) as u16);
+            last = cy;
+            let along = self.reach(cy, self.h, 0).map(|(e, d)| (&self.edges[e][first as usize..], d));
+            let grain = &grain[(cy as usize & 63) * 64..][..64];
+            let grain = |x: usize| grain[(first as usize + x) & 63] as u32;
+            // Between the sides only one edge can light a cell.
+            match along {
+                Some((lines, d)) => {
+                    for (x, (c, l)) in cells[left..right].iter_mut().zip(&lines[left..right]).enumerate() {
+                        *c = pixel(self.give(l, d), &l.color, grain(left + x));
                     }
                 }
+                None => cells[left..right].fill(0),
             }
-            // Too far from the notch: nothing to see there.
-            if light.iter().any(|l| *l > 256) {
-                let cols = (x..x + w).map(|i| share(i, self.w)).collect();
-                let rows = (y..y + h).map(|i| share(i, self.h)).collect();
-                out.push(Map { x, y, w, h, light, way, cols, rows });
+            for (from, to, e) in [(0, left, 2), (right, cells.len(), 3)] {
+                let side = &self.edges[e][cy as usize];
+                for x in from..to {
+                    let cx = first + x as i32;
+                    let ls = self.give(side, if e == 2 { cx } else { self.w - 1 - cx });
+                    cells[x] = match along.map(|(lines, d)| (&lines[x], d)).map(|(l, d)| (l, self.give(l, d))) {
+                        // In a corner two edges light the same place, and mix by how much.
+                        Some((l, la)) if la > 0 => {
+                            let hue = (l.hue as u64 * la as u64 + side.hue as u64 * ls as u64) / (la + ls) as u64;
+                            let light = la + ((ls as u64 * (65_280 - la) as u64) / 65_280) as u32;
+                            pixel(light, &ink[hue as usize & (INK - 1)], grain(x))
+                        }
+                        _ => pixel(ls, &side.color, grain(x)),
+                    };
+                }
+            }
+            match self.cell {
+                1 => row.copy_from_slice(&cells),
+                2 => row.chunks_mut(2).zip(&cells).for_each(|(px, c)| px.fill(*c)),
+                n => row.chunks_mut(n as usize).zip(&cells).for_each(|(px, c)| px.fill(*c)),
             }
         }
-        out
     }
 }
 
-impl Map {
-    fn paint(&self, out: &mut [u32], ink: &[[u32; 3]], turn: usize, env: Option<&[u32]>, grain: &[u8]) {
-        let w = self.w as usize;
-        for (y, (row, light)) in out.chunks_exact_mut(w).zip(self.light.chunks_exact(w)).enumerate() {
-            let at = self.rows[y] + turn;
-            let grain = &grain[(y & 63) * 64..][..64];
-            let way = env.filter(|_| !self.way.is_empty()).map(|e| (e, &self.way[y * w..][..w]));
-            for x in 0..w {
-                let mut l = light[x] as u32;
-                if let Some((env, way)) = way {
-                    l = (l * env[(way[x] as usize).min(env.len() - 1)]) >> 8;
-                }
-                row[x] = pixel(l, &ink[(self.cols[x] + at) & (INK - 1)], grain[x & 63] as u32);
-            }
-        }
-    }
+/// How much light a place gets when it comes from the notch, by the way there.
+fn reach_of_notch(way: f32) -> f32 {
+    (-(way / 1150.0).powi(2)).exp()
+}
+
+/// A band's hit `late` frames ago, without steps between the frames.
+fn past(hits: &[f32; HITS], late: f32) -> f32 {
+    let at = |i: usize| hits[i.min(HITS - 1)];
+    let i = late as usize;
+    // Averaged a little: a hit starts at once, its edge on the way should not.
+    let soft = |i: usize| (at(i.saturating_sub(1)) + at(i) * 2.0 + at(i + 1)) / 4.0;
+    lerp(soft(i), soft(i + 1), late.fract())
 }
 
 /// Fixed noise that keeps the soft light from showing as bands.
@@ -505,13 +587,22 @@ struct Strip {
     dib: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u32,
+    /// Where it is on its screen, and on all of them.
+    from: (i32, i32),
     at: POINT,
     size: SIZE,
-    map: Map,
     grain: Vec<u8>,
     alpha: Option<u8>,
     fresh: bool,
     visible: bool,
+}
+
+fn strips(f: &Field, s: &Scene, notch: HWND) -> Vec<Strip> {
+    f.rects()
+        .into_iter()
+        .filter(|r| r.2 > 0 && r.3 > 0 && f.lit(*r))
+        .filter_map(|r| Strip::new(f.cell, r, s, notch))
+        .collect()
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -519,8 +610,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESUL
 }
 
 impl Strip {
-    fn new(map: Map, s: &Scene, notch: HWND) -> Option<Self> {
-        let (w, h) = (map.w, map.h);
+    fn new(cell: i32, (x, y, w, h): (i32, i32, i32, i32), s: &Scene, notch: HWND) -> Option<Self> {
+        let m = &s.monitor;
+        let (x, y) = (x * cell, y * cell);
+        // The last cells may stick out of the screen.
+        let (w, h) = ((w * cell).min(m.right - m.left - x), (h * cell).min(m.bottom - m.top - y));
         unsafe {
             let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
             let wc = WNDCLASSEXW {
@@ -552,9 +646,9 @@ impl Strip {
                 dib: HBITMAP::default(),
                 old: HGDIOBJ::default(),
                 bits: null_mut(),
-                at: POINT { x: s.monitor.left + map.x, y: s.monitor.top + map.y },
+                from: (x, y),
+                at: POINT { x: m.left + x, y: m.top + y },
                 size: SIZE { cx: w, cy: h },
-                map,
                 grain: grain(),
                 alpha: None,
                 fresh: false,
@@ -580,12 +674,13 @@ impl Strip {
         }
     }
 
-    fn paint(&mut self, ink: &[[u32; 3]], turn: usize, env: Option<&[u32]>) {
+    fn paint(&mut self, field: &Field, ink: &[[u32; 3]]) {
+        let w = self.size.cx as usize;
         let out = unsafe {
             let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, self.map.light.len())
+            std::slice::from_raw_parts_mut(self.bits, w * self.size.cy as usize)
         };
-        self.map.paint(out, ink, turn, env, &self.grain);
+        field.paint(out, self.from, w, ink, &self.grain);
         self.fresh = true;
     }
 
@@ -654,41 +749,30 @@ impl Drop for Strip {
     }
 }
 
-/// The whole glow as one premultiplied BGRA picture, `t` seconds into a new
-/// song's light or at this loudness. For checking it without a screen.
+/// The whole glow as one premultiplied BGRA picture: `t` seconds into a new
+/// song's light, or the music after these hits. For checking it without a screen.
 #[cfg(feature = "dev")]
-pub fn picture(s: &Scene, t: Option<f32>, level: f32) -> Vec<u8> {
-    let w = (s.monitor.right - s.monitor.left) as usize;
-    let mut all = vec![0u8; w * (s.monitor.bottom - s.monitor.top) as usize * 4];
-    let env = t.map(|t| envelope(t, s.k, &s.monitor));
-    let fade = t.map_or(lerp(QUIET, 1.0, level), |t| 1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS)));
+pub fn picture(s: &Scene, t: Option<f32>, hits: &Hits, sway: f32) -> Vec<u8> {
+    let (w, h) = (s.monitor.right - s.monitor.left, s.monitor.bottom - s.monitor.top);
+    let mut f = Field::new(s);
+    f.light(&t.map_or(Look::Music(hits, sway), Look::Run), &ink(&s.colors));
+    let mut out = vec![0u32; (w * h) as usize];
+    f.paint(&mut out, (0, 0), w as usize, &ink(&s.colors), &grain());
+    let fade = t.map_or(1.0, |t| 1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS)));
     let alpha = (fade * strength(s) * 255.0).round() as u32;
-    let grain = grain();
-    for m in Field::new(s).maps() {
-        let mut out = vec![0u32; m.light.len()];
-        m.paint(&mut out, &ink(&s.colors), 0, env.as_deref(), &grain);
-        for (y, row) in out.chunks_exact(m.w as usize).enumerate() {
-            for (x, p) in row.iter().enumerate() {
-                let at = ((y + m.y as usize) * w + x + m.x as usize) * 4;
-                for (o, v) in all[at..at + 4].iter_mut().zip(p.to_le_bytes()) {
-                    *o = (v as u32 * alpha / 255) as u8;
-                }
-            }
-        }
-    }
-    all
+    out.iter().flat_map(|p| p.to_le_bytes()).map(|v| (v as u32 * alpha / 255) as u8).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scene(style: i32, x: i32, y: i32) -> Scene {
+    fn scene(style: i32, x: i32, y: i32, k: f32) -> Scene {
         Scene {
             style,
             strength: 60,
-            monitor: RECT { left: 0, top: 0, right: 960, bottom: 600 },
-            k: 1.0,
+            monitor: RECT { left: 0, top: 0, right: 961, bottom: 601 },
+            k,
             bar: RECT { left: x - 100, top: y, right: x + 100, bottom: y + 38 },
             playing: true,
             away: false,
@@ -698,46 +782,99 @@ mod tests {
         }
     }
 
+    fn painted(s: &Scene, look: &Look) -> Vec<u32> {
+        let mut f = Field::new(s);
+        f.light(look, &ink(&s.colors));
+        let mut out = vec![0; 961 * 601];
+        f.paint(&mut out, (0, 0), 961, &ink(&s.colors), &grain());
+        out
+    }
+
     #[test]
-    fn light_ends_inside_its_strip() {
-        for style in [AROUND, NOTCH, SONGS] {
-            for (x, y) in [(480, 0), (100, 0), (480, 560)] {
-                let f = Field::new(&scene(style, x, y));
-                let d = f.deep;
-                for px in d..f.w - d {
-                    assert!(f.at(px, d).0 < 0.001 && f.at(px, f.h - 1 - d).0 < 0.001);
+    fn strips_show_exactly_the_whole_picture() {
+        // So nothing is cut off at a strip's end, and the corners fit.
+        for k in [1.0, 1.5, 2.0, 3.0] {
+            for style in [AROUND, NOTCH, SONGS] {
+                let s = scene(style, 300, 0, k);
+                let look = Look::Music(&[[1.0; HITS]; BANDS], 2.0);
+                let whole = painted(&s, &look);
+                let mut f = Field::new(&s);
+                f.light(&look, &ink(&s.colors));
+                let mut seen = vec![0; whole.len()];
+                for (x, y, w, h) in f.rects() {
+                    let (x, y) = (x * f.cell, y * f.cell);
+                    let (w, h) = ((w * f.cell).min(961 - x) as usize, (h * f.cell).min(601 - y) as usize);
+                    let mut out = vec![0; w * h];
+                    f.paint(&mut out, (x, y), w, &ink(&s.colors), &grain());
+                    for (i, row) in out.chunks_exact(w).enumerate() {
+                        let at = (y as usize + i) * 961 + x as usize;
+                        seen[at..at + w].copy_from_slice(row);
+                    }
                 }
-                for py in d..f.h - d {
-                    assert!(f.at(d, py).0 < 0.001 && f.at(f.w - 1 - d, py).0 < 0.001);
+                assert!(seen == whole, "style {style} at {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_light_has_no_seams() {
+        // Neighbors look alike everywhere, also in the corners and mid-swell.
+        let mut hits = [[0.0; HITS]; BANDS];
+        for (b, band) in hits.iter_mut().enumerate() {
+            band.iter_mut().enumerate().for_each(|(i, h)| *h = (-(i as f32) * 0.18 * (b + 1) as f32).exp());
+        }
+        for style in [AROUND, NOTCH] {
+            for x in [480, 200] {
+                let out = painted(&scene(style, x, 0, 1.0), &Look::Music(&hits, 1.0));
+                let part = |p: u32, i: u32| (p >> (8 * i) & 255) as i32;
+                for y in 0..600 {
+                    for x in 0..960 {
+                        let p = out[y * 961 + x];
+                        for q in [out[y * 961 + x + 1], out[(y + 1) * 961 + x]] {
+                            assert!((0..4).all(|i| (part(p, i) - part(q, i)).abs() < 26), "{style} at {x},{y}");
+                        }
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn a_running_light_has_no_seams() {
-        // Next to each other and visible: about the same way from the notch.
-        for x in [480, 100, 900] {
-            let f = Field::new(&scene(SONGS, x, 0));
-            for y in 0..f.h - 1 {
-                for x in (0..f.deep).chain(f.w - f.deep..f.w - 1) {
-                    let ((a, p), (b, q)) = (f.at(x, y), f.at(x, y + 1));
-                    assert!((a - b).abs() < 0.06, "{x},{y}");
-                    assert!((p - q).abs() * a.min(b) < 24.0, "{x},{y}: {p} {q} at {a}");
-                }
-            }
+    fn each_section_has_its_band() {
+        let s = scene(AROUND, 480, 0, 1.0);
+        let none = painted(&s, &Look::Music(&[[0.0; HITS]; BANDS], 2.0));
+        let gain = |band: usize, at: usize| {
+            let mut hits = [[0.0; HITS]; BANDS];
+            hits[band] = [1.0; HITS];
+            (painted(&s, &Look::Music(&hits, 2.0))[at] >> 24) as i32 - (none[at] >> 24) as i32
+        };
+        // Under the notch, and across from it: bass.
+        for at in [480, 600 * 961 + 480] {
+            assert!(gain(0, at) > 100 && gain(1, at) < 40 && gain(2, at) < 40);
         }
+        // A third and two thirds of the way to the next bass.
+        assert!(gain(1, 480 + 260) > 100 && gain(1, 480 + 260) > gain(0, 480 + 260) * 2);
+        assert!(gain(2, 961 * 60 + 960) > 60);
     }
 
     #[test]
-    fn the_light_reaches_everything() {
-        let s = scene(SONGS, 100, 0);
-        let (f, m) = (Field::new(&s), s.monitor);
-        let (start, end) = (envelope(0.0, 1.0, &m), envelope(RUN_SECS, 1.0, &m));
-        assert!(start.iter().all(|v| *v == 0));
-        for (x, y) in [(0, 0), (959, 0), (0, 599), (959, 599), (480, 599)] {
-            let i = (f.at(x, y).1 / 4.0) as usize;
-            assert!(i < end.len() && end[i] > 150);
+    fn swells_with_the_music() {
+        let s = scene(AROUND, 480, 0, 1.0);
+        let sum = |hit: f32| -> u64 {
+            painted(&s, &Look::Music(&[[hit; HITS]; BANDS], 2.0)).iter().map(|p| (p >> 24) as u64).sum()
+        };
+        assert!(sum(1.0) > sum(0.0) * 4, "{} {}", sum(1.0), sum(0.0));
+    }
+
+    #[test]
+    fn a_new_song_lights_everything() {
+        for (x, y) in [(100, 0), (480, 0), (480, 560)] {
+            let s = scene(SONGS, x, y, 1.0);
+            assert!(painted(&s, &Look::Run(0.0)).iter().all(|p| *p == 0));
+            let end = painted(&s, &Look::Run(RUN_SECS));
+            for (x, y) in [(0, 0), (960, 0), (0, 600), (960, 600), (480, 600), (480, 0)] {
+                assert!(end[y * 961 + x] >> 24 > 140);
+            }
         }
     }
 

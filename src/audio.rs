@@ -1,17 +1,237 @@
-//! Live output level for the visualizer.
+//! What the visualizer and the screen glow know about the sound.
 //!
-//! Uses the endpoint peak meter that Windows already maintains for the volume
-//! mixer (`IAudioMeterInformation`). Nothing is recorded or captured: reading it
-//! is a single cheap call, and we only call it while something is animating.
+//! The visualizer uses the endpoint peak meter that Windows already maintains
+//! for the volume mixer (`IAudioMeterInformation`): reading it is a single cheap
+//! call, and we only call it while something is animating.
+//!
+//! The screen glow, while it follows music, also has to tell bass from voice.
+//! `Ears` then listens to what the PC plays. Each bit of sound is boiled down to
+//! three loudness numbers on the spot and forgotten: nothing is kept, saved or
+//! sent, and the microphone is never touched.
 
-use std::time::Instant;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use windows::{
     core::PWSTR,
     Win32::Media::Audio::Endpoints::IAudioMeterInformation,
-    Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator},
-    Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL},
+    Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+    },
+    Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    },
 };
+
+use crate::anim::{clamp01, lerp};
+
+/// Turns the output's peak into a pulse on the beat. Most songs are loud nearly
+/// all the time, so how loud they are barely moves; what stands out is each hit
+/// against the last second or two.
+#[derive(Default)]
+pub struct Pulse {
+    lo: f32,
+    hi: f32,
+    /// The loudest it was lately: quiet parts of a song pulse less.
+    loud: f32,
+    value: f32,
+}
+
+impl Pulse {
+    /// `fall` is how fast it goes down again, per second.
+    pub fn step(&mut self, peak: f32, dt: f32, fall: f32) -> f32 {
+        let k = 1.0 - (-dt / 1.6).exp();
+        self.hi = if peak > self.hi { peak } else { lerp(self.hi, peak, k) };
+        self.lo = if peak < self.lo { peak } else { lerp(self.lo, peak, k) };
+        self.loud = peak.max(self.loud * (1.0 - dt / 20.0));
+        // A steady sound has no hits: small wobbles in it must not count as some.
+        let span = (self.hi - self.lo).max(self.hi * 0.3).max(0.004);
+        let hit = clamp01((peak - self.lo) / span).powf(1.5);
+        let to = hit * lerp(0.5, 1.0, clamp01(self.hi / self.loud.max(0.01)));
+        // Up at once, down softly.
+        self.value = if to > self.value { to } else { lerp(self.value, to, 1.0 - (-dt * fall).exp()) };
+        self.value
+    }
+}
+
+/// Bass, voice (and most melodies), highs.
+pub const BANDS: usize = 3;
+
+/// One second-order filter (Butterworth).
+#[derive(Clone, Copy, Default)]
+struct Filter {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [f32; 2],
+}
+
+impl Filter {
+    fn new(low: bool, hz: f32, rate: f32) -> Self {
+        let w = std::f32::consts::TAU * (hz / rate).min(0.45);
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+        let side = if low { 1.0 - cos } else { 1.0 + cos } / 2.0;
+        let mid = if low { 1.0 - cos } else { -1.0 - cos };
+        let a0 = 1.0 + alpha;
+        Filter { b: [side / a0, mid / a0, side / a0], a: [-2.0 * cos / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
+    }
+
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// Splits sound into the bands and keeps only the loudest moment of each.
+struct Splitter {
+    filters: [[Filter; 3]; BANDS],
+    loudest: [f32; BANDS],
+}
+
+impl Splitter {
+    fn new(rate: f32) -> Self {
+        let low = |hz| Filter::new(true, hz, rate);
+        let high = |hz| Filter::new(false, hz, rate);
+        Splitter {
+            filters: [
+                [low(130.0), low(130.0), high(25.0)],
+                [high(350.0), high(350.0), low(3000.0)],
+                [high(6000.0), high(6000.0), high(6000.0)],
+            ],
+            loudest: [0.0; BANDS],
+        }
+    }
+
+    fn hear(&mut self, x: f32) {
+        // A broken sample must not stay in the filters.
+        let x = if x.is_finite() { x.clamp(-4.0, 4.0) } else { 0.0 };
+        for (band, top) in self.filters.iter_mut().zip(&mut self.loudest) {
+            *top = top.max(band.iter_mut().fold(x, |x, f| f.run(x)).abs());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Heard {
+    /// The loudest moment of each band since last asked, as f32 bits.
+    bands: [AtomicU32; BANDS],
+    /// Whether listening works.
+    works: AtomicBool,
+    stop: AtomicBool,
+}
+
+/// Listens to what the PC plays, on its own thread, for as long as it exists.
+pub struct Ears(Arc<Heard>);
+
+impl Ears {
+    pub fn open() -> Self {
+        let heard = Arc::new(Heard::default());
+        let h = heard.clone();
+        let _ = std::thread::Builder::new().name("ears".into()).stack_size(128 * 1024).spawn(move || unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+            while !h.stop.load(Ordering::Acquire) {
+                // Ends when the output device changes or goes away: start over.
+                let _ = listen(&h);
+                h.works.store(false, Ordering::Release);
+                for _ in 0..10 {
+                    if !h.stop.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+            if com.is_ok() {
+                CoUninitialize();
+            }
+        });
+        Ears(heard)
+    }
+
+    /// The loudest moment of each band since the last call, or `None` while
+    /// listening doesn't work.
+    pub fn bands(&self) -> Option<[f32; BANDS]> {
+        let bands = std::array::from_fn(|i| f32::from_bits(self.0.bands[i].swap(0, Ordering::AcqRel)));
+        self.0.works.load(Ordering::Acquire).then_some(bands)
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Release);
+    }
+}
+
+unsafe fn device_id(e: &IMMDeviceEnumerator) -> windows::core::Result<String> {
+    let id: PWSTR = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?;
+    let s = id.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(id.0 as *const _));
+    Ok(s)
+}
+
+/// Reads the default output until told to stop, or until that output changes.
+unsafe fn listen(heard: &Heard) -> windows::core::Result<()> {
+    let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let id = device_id(&e)?;
+    let client: IAudioClient = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)?;
+    let format = client.GetMixFormat()?;
+    let f: WAVEFORMATEX = format.read_unaligned();
+    // Windows mixes in 32-bit floats. "Extensible" formats say so further on.
+    let kind = match f.wFormatTag {
+        0xFFFE if f.cbSize >= 22 => (format as *const u8).add(24).cast::<u16>().read_unaligned(),
+        t => t,
+    };
+    let (channels, rate) = (f.nChannels as usize, f.nSamplesPerSec);
+    let fits = kind == 3 && f.wBitsPerSample == 32 && channels > 0 && f.nBlockAlign as usize == channels * 4;
+    let ready = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, format, None);
+    CoTaskMemFree(Some(format as *const _));
+    ready?;
+    if !fits || rate == 0 {
+        // Nothing we can read. Wait for another device rather than ask again and again.
+        while !heard.stop.load(Ordering::Acquire) && device_id(&e)? == id {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        return Ok(());
+    }
+    let capture: IAudioCaptureClient = client.GetService()?;
+    client.Start()?;
+    heard.works.store(true, Ordering::Release);
+    let mut split = Splitter::new(rate as f32);
+    let mut checked = Instant::now();
+    while !heard.stop.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(12));
+        while capture.GetNextPacketSize()? > 0 {
+            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !data.is_null() {
+                let sound = std::slice::from_raw_parts(data as *const f32, frames as usize * channels);
+                let used = channels.min(2);
+                for frame in sound.chunks_exact(channels) {
+                    split.hear(frame[..used].iter().sum::<f32>() / used as f32);
+                }
+            }
+            capture.ReleaseBuffer(frames)?;
+        }
+        for (to, top) in heard.bands.iter().zip(&mut split.loudest) {
+            let top = std::mem::take(top);
+            // Both are positive, so their bits compare like the numbers.
+            to.fetch_max(top.to_bits(), Ordering::AcqRel);
+        }
+        if checked.elapsed().as_secs() >= 2 {
+            checked = Instant::now();
+            if device_id(&e)? != id {
+                break; // headphones plugged in, for example
+            }
+        }
+    }
+    client.Stop()
+}
 
 pub struct Meter {
     enumerator: Option<IMMDeviceEnumerator>,
@@ -59,10 +279,15 @@ impl Meter {
         }
     }
 
+    /// The output's peak right now, 0 to 1, or `None` if no meter.
+    pub fn peak(&mut self) -> Option<f32> {
+        self.refresh_device();
+        unsafe { self.meter.as_ref()?.GetPeakValue().ok() }
+    }
+
     /// Returns the current level in 0..1 (auto-gained), or `None` if no meter.
     pub fn level(&mut self) -> Option<f32> {
-        self.refresh_device();
-        let peak = unsafe { self.meter.as_ref()?.GetPeakValue().ok()? };
+        let peak = self.peak()?;
         // dB scale feels far more musical than linear amplitude.
         let db = if peak > 1e-5 { 20.0 * peak.log10() } else { -90.0 };
         let raw = ((db + 42.0) / 42.0).clamp(0.0, 1.0);
@@ -83,5 +308,81 @@ impl Meter {
         let k = if v > self.smooth { 0.65 } else { 0.22 };
         self.smooth += (v - self.smooth) * k;
         Some(if raw <= 0.0 { 0.0 } else { self.smooth })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pulse over the last beats of `peak(t)`, as lowest and highest.
+    fn range(peak: impl Fn(f32) -> f32) -> (f32, f32) {
+        let mut p = Pulse::default();
+        let all: Vec<f32> = (0..600).map(|i| p.step(peak(i as f32 / 30.0), 1.0 / 30.0, 7.0)).collect();
+        all[540..].iter().fold((1.0, 0.0), |(a, b), v| (v.min(a), v.max(b)))
+    }
+
+    /// A drum every half second over music that is loud all the time.
+    fn song(t: f32) -> f32 {
+        0.55 + 0.35 * (-(t % 0.5) * 12.0).exp()
+    }
+
+    #[test]
+    fn pulses_on_the_beat_of_a_loud_song() {
+        let (lo, hi) = range(song);
+        assert!(hi > 0.8 && lo < 0.3, "{lo} {hi}");
+        // Just the same with the volume turned down.
+        let (lo, hi) = range(|t| song(t) * 0.1);
+        assert!(hi > 0.8 && lo < 0.3, "{lo} {hi}");
+    }
+
+    #[test]
+    fn tells_bass_from_voice_from_highs() {
+        for rate in [44_100.0, 48_000.0, 192_000.0] {
+            for (hz, band) in [(50.0, 0), (90.0, 0), (800.0, 1), (1500.0, 1), (10_000.0, 2), (14_000.0, 2)] {
+                let mut s = Splitter::new(rate);
+                for i in 0..rate as usize / 4 {
+                    if i == rate as usize / 8 {
+                        s.loudest = [0.0; BANDS]; // after the start has settled
+                    }
+                    s.hear((i as f32 / rate * hz * std::f32::consts::TAU).sin());
+                }
+                for (b, v) in s.loudest.into_iter().enumerate() {
+                    assert!(if b == band { v > 0.6 } else { v < 0.12 }, "{hz} Hz at {rate}: {:?}", s.loudest);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broken_samples_do_not_stick() {
+        let mut s = Splitter::new(48_000.0);
+        [f32::NAN, f32::INFINITY, -1e30].into_iter().for_each(|x| s.hear(x));
+        (0..48_000).for_each(|_| s.hear(0.0));
+        s.loudest = [0.0; BANDS];
+        s.hear(0.0);
+        assert!(s.loudest.iter().all(|v| *v < 1e-3), "{:?}", s.loudest);
+    }
+
+    /// Run by hand: whether listening works on this PC, and what it costs.
+    #[test]
+    #[ignore]
+    fn listens_on_this_pc() {
+        let ears = Ears::open();
+        std::thread::sleep(Duration::from_millis(1500));
+        let heard = ears.bands();
+        println!("heard {heard:?}");
+        assert!(heard.is_some());
+        let (mut s, at) = (Splitter::new(48_000.0), Instant::now());
+        (0..480_000).for_each(|i| s.hear((i as f32 * 0.1).sin()));
+        println!("10 s of sound took {:?} {:?}", at.elapsed(), s.loudest);
+    }
+
+    #[test]
+    fn stays_calm_without_a_beat() {
+        let (lo, hi) = range(|_| 0.0);
+        assert_eq!((lo, hi), (0.0, 0.0));
+        let (lo, hi) = range(|t| 0.5 + 0.01 * (t * 40.0).sin());
+        assert!(hi - lo < 0.15 && hi < 0.25, "{lo} {hi}");
     }
 }

@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Screen glow** reacts much more. Bass, voice and highs each have their own sections, which swell and shift color with their part of the song. To tell them apart, the app reads the sound your PC plays while the glow is on. No sound is saved or sent.
+
 ## [2.3.0] - 2026-12-29
 
 ### Added
