@@ -32,7 +32,7 @@ use windows::{
 use crate::anim::{clamp01, lerp};
 
 /// Follows how strong one part of the music is, compared to its own loudest
-/// moments lately. Slow on purpose: it breathes with the song, and a soft
+/// moments lately. It rises with a hit and sinks softly: it breathes with the song, and a soft
 /// passage or a weaker hit stays smaller than a strong one.
 #[derive(Clone, Copy, Default)]
 pub struct Follower {
@@ -59,9 +59,9 @@ impl Follower {
         // What is always there fades into the background, what comes and goes stands out.
         let floor = self.usual * 0.65;
         let to = clamp01((now - floor) / (1.0 - floor)).powf(1.2);
-        // Twice softened, so it eases into every rise as well as out of it.
-        self.first = toward(self.first, to, if to > self.first { 0.07 } else { 0.42 });
-        self.value = toward(self.value, self.first, 0.13);
+        // Softened a second time, just enough that a rise is no jump.
+        self.first = toward(self.first, to, if to > self.first { 0.02 } else { 0.45 });
+        self.value = toward(self.value, self.first, 0.055);
         self.value
     }
 }
@@ -327,7 +327,7 @@ mod tests {
     /// A follower's value over time, for `peak(t)`.
     fn follow(peak: impl Fn(f32) -> f32) -> Vec<f32> {
         let mut f = Follower::default();
-        (0..600).map(|i| f.step(peak(i as f32 / 30.0), 1.0 / 30.0)).collect()
+        (0..1200).map(|i| f.step(peak(i as f32 / 60.0), 1.0 / 60.0)).collect()
     }
 
     fn range(v: &[f32]) -> (f32, f32) {
@@ -339,17 +339,20 @@ mod tests {
         let song = |t: f32| (-(t % 0.5) * 9.0).exp();
         for volume in [0.9, 0.05] {
             let v = follow(|t| song(t) * volume);
-            let (lo, hi) = range(&v[300..]);
+            let (lo, hi) = range(&v[600..]);
             assert!(hi - lo > 0.15 && hi > 0.4, "{lo} {hi}");
-            // Never a jump: less than a tenth of the way in one frame.
-            assert!(v.windows(2).all(|w| (w[1] - w[0]).abs() < 0.1));
+            // It answers a hit within an eighth of a second, yet without a jump.
+            let beat = &v[1170..1200];
+            let top = beat.iter().position(|x| *x == range(beat).1).unwrap();
+            assert!(top <= 7, "{top}");
+            assert!(v.windows(2).all(|w| (w[1] - w[0]).abs() < 0.18));
         }
     }
 
     #[test]
     fn a_weak_hit_stays_smaller_than_a_strong_one() {
         let v = follow(|t| (-(t % 1.0) * 6.0).exp() * if t as i32 % 2 == 0 { 0.8 } else { 0.3 });
-        let (strong, weak) = (range(&v[540..570]).1, range(&v[575..600]).1);
+        let (strong, weak) = (range(&v[1080..1140]).1, range(&v[1150..1200]).1);
         assert!(weak < strong * 0.75, "{weak} {strong}");
     }
 

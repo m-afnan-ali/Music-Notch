@@ -132,6 +132,11 @@ fn facts(hwnd: HWND) -> Option<Facts> {
     }
 }
 
+/// Whether a window is maximized or fills a side of a split screen.
+pub fn is_docked(hwnd: HWND) -> bool {
+    facts(hwnd).is_some_and(|f| f.counts() && f.docked)
+}
+
 /// Placed on a part of the screen by Windows (Win+arrows, snap layouts). Before
 /// Windows 10 1903 it can't be asked, so the function is looked up.
 fn snapped(hwnd: HWND) -> bool {
@@ -388,6 +393,12 @@ pub fn pointer() -> Option<Pointer> {
         GetCursorPos(&mut p).ok()?;
     }
     Some(Pointer { x: p.x, y: p.y, pressed })
+}
+
+/// Where the pointer is on the screen, without touching what `pointer` knows.
+pub fn position() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
 }
 
 /// Lets clicks and scrolling through the (layered) notch window, or stops that.

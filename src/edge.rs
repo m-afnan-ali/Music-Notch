@@ -37,6 +37,10 @@ const FADE_SECS: f32 = 2.0;
 /// Between two songs players say for a moment that nothing plays. The glow only
 /// sinks with the sound then, and starts to leave after this long.
 const HOLD_SECS: f32 = 1.5;
+/// How far it reaches while a window fills the screen or a side of it, and how
+/// long it takes to change to that.
+const SMALL: f32 = 0.42;
+const SHRINK_SECS: f32 = 0.9;
 /// How long it takes to come and to go.
 const COME_SECS: f32 = 1.0;
 const LEAVE_SECS: f32 = 1.8;
@@ -76,11 +80,12 @@ impl Flow {
             let level = self.followers[b].step(peak, dt);
             self.levels[b] = level;
             // Some go one way round, some the other, and faster while they play.
-            let speed = (0.004 + 0.034 * level) * (1.0 + 0.23 * b as f32) * [1.0, -0.8, -1.0, 0.7, 0.9, -0.6][b];
+            let speed = (0.001 + 0.022 * level) * (1.0 + 0.23 * b as f32) * [1.0, -0.8, -1.0, 0.7, 0.9, -0.6][b];
             self.places[b] = (self.places[b] + speed * dt).rem_euclid(1.0);
         }
-        self.whole = self.all.step(heard.into_iter().fold(0.0, f32::max), dt);
-        self.turn = (self.turn + (0.008 + 0.03 * self.whole) * dt).fract();
+        // The beat lives in the bass, and moves the whole light a little.
+        self.whole = self.all.step(heard[0].max(heard[1]).max(heard[3] * 0.6), dt);
+        self.turn = (self.turn + (0.002 + 0.03 * self.whole) * dt).fract();
     }
 
     /// Without music: a slow breath, every part in its own time.
@@ -104,7 +109,7 @@ impl Flow {
             sum += w * level;
             weights += w;
         }
-        clamp01(sum / weights * 1.15 + self.whole * 0.1)
+        clamp01(sum / weights * 0.85 + self.whole * 0.4)
     }
 }
 
@@ -122,6 +127,8 @@ pub struct Scene {
     pub playing: bool,
     /// The user's music app fills the screen: glow for looks, music or not.
     pub showcase: bool,
+    /// Keep close to the edges.
+    pub small: bool,
     /// Something full screen is in front, or the notch is hidden.
     pub away: bool,
     pub song: u64,
@@ -136,6 +143,8 @@ pub struct Edge {
     clock: Option<std::sync::Arc<FrameClock>>,
     strips: Vec<Strip>,
     stale: bool,
+    /// How far it reaches now, from `SMALL` to 1.
+    reach: f32,
     field: Option<Field>,
     flow: Flow,
     /// Only while the glow follows music.
@@ -147,6 +156,8 @@ pub struct Edge {
     /// When there last was a reason for it, and whether it follows music now.
     due: Option<Instant>,
     flowing: bool,
+    /// The light last rose then: that is when it is drawn at 60 fps.
+    rose: Option<Instant>,
     clock_secs: f32,
     colors: [[f32; 3]; 3],
     /// The song that last had its light, one waiting for its turn, and the
@@ -166,6 +177,7 @@ impl Edge {
             clock: None,
             strips: Vec::new(),
             stale: true,
+            reach: 1.0,
             field: None,
             flow: Flow::default(),
             ears: None,
@@ -174,6 +186,7 @@ impl Edge {
             shown: 0.0,
             due: None,
             flowing: false,
+            rose: None,
             clock_secs: 0.0,
             colors: [[1.0; 3]; 3],
             seen: None,
@@ -224,8 +237,15 @@ impl Edge {
             self.last = now;
             self.colors = self.scene.as_ref().map_or([[1.0; 3]; 3], |s| s.colors);
             self.flow = Flow::new(self.seen.unwrap_or(0));
+            self.reach = self.scene.as_ref().map_or(1.0, reach);
+            self.stale = true;
         }
         clock.set(if self.run.is_some() { 1 } else { 2 });
+    }
+
+    /// Whether it is on, or could be.
+    pub fn is_used(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.style != OFF)
     }
 
     /// Whether the glow should be on right now.
@@ -263,15 +283,23 @@ impl Edge {
                 return;
             }
         }
+        let dt = secs(now, self.last).min(0.1);
+        self.last = now;
+        // The strips are only as deep as they need to be.
+        let to = reach(&s);
+        let step = dt * (1.0 - SMALL) / SHRINK_SECS;
+        self.reach = if to > self.reach { (self.reach + step).min(to) } else { (self.reach - step).max(to) };
+        let need = if self.reach > SMALL || to > SMALL { 1.0 } else { SMALL };
+        if self.field.as_ref().is_some_and(|f| f.room != need) {
+            self.stale = true;
+        }
         // Dropped at the end, once the new strips show.
         let mut old = Vec::new();
         if self.stale && s.style != OFF && !leaving {
-            let field = Field::new(&s);
+            let field = Field::new(&s, need);
             old = std::mem::replace(&mut self.strips, strips(&field, &s, self.notch));
             (self.field, self.stale) = (Some(field), false);
         }
-        let dt = secs(now, self.last).min(0.1);
-        self.last = now;
 
         let mut run = None;
         if let Some(at) = self.run {
@@ -345,7 +373,11 @@ impl Edge {
                 let ears = self.ears.get_or_insert_with(Ears::open);
                 ears.bands().unwrap_or_else(|| [self.meter.peak().unwrap_or(0.0); BANDS])
             };
+            let before = self.flow.levels;
             self.flow.step(heard, dt);
+            if self.flow.levels.iter().zip(before).any(|(now, was)| now - was > 0.015) {
+                self.rose = Some(now);
+            }
             (Look::Music(&self.flow), 1.0)
         };
         self.flowing = run.is_none();
@@ -355,6 +387,7 @@ impl Edge {
         let alpha = (opacity * ease(self.shown) * strength(&s) * 255.0).round() as u8;
         if let Some(field) = &mut self.field {
             let ink = ink(&self.colors);
+            field.reach = ease_between(self.reach);
             field.light(&look, &ink);
             for strip in &mut self.strips {
                 strip.paint(field);
@@ -362,7 +395,9 @@ impl Edge {
             }
         }
         drop(old);
-        clock.set(if run.is_some_and(|t| t < RUN_SECS + 0.05 && !still) { 1 } else { 2 });
+        let quick =
+            run.is_some_and(|t| t < RUN_SECS + 0.05 && !still) || self.rose.is_some_and(|at| secs(now, at) < 0.08);
+        clock.set(if quick { 1 } else { 2 });
     }
 
     fn stop(&mut self) {
@@ -400,6 +435,19 @@ impl Drop for Edge {
 
 fn secs(now: Instant, at: Instant) -> f32 {
     now.saturating_duration_since(at).as_secs_f32()
+}
+
+fn reach(s: &Scene) -> f32 {
+    if s.small {
+        SMALL
+    } else {
+        1.0
+    }
+}
+
+/// Starts and ends the way between the two sizes softly.
+fn ease_between(reach: f32) -> f32 {
+    lerp(SMALL, 1.0, ease(clamp01((reach - SMALL) / (1.0 - SMALL))))
 }
 
 /// The opacity at full loudness.
@@ -464,8 +512,12 @@ struct Field {
     cell: i32,
     w: i32,
     h: i32,
-    /// How far the light can reach in.
+    /// How far the light can reach in, how far it could with all its room, how
+    /// much of that there is, and how much it uses now.
     deep: i32,
+    full: f32,
+    room: f32,
+    reach: f32,
     style: i32,
     /// Cells per logical pixel.
     k: f32,
@@ -476,13 +528,13 @@ struct Field {
 }
 
 impl Field {
-    fn new(s: &Scene) -> Self {
+    fn new(s: &Scene, room: f32) -> Self {
         let m = &s.monitor;
         let cell = ((s.k * 2.0) as i32).clamp(1, 4);
         let (w, h) = ((m.right - m.left + cell - 1) / cell, (m.bottom - m.top + cell - 1) / cell);
         let k = s.k / cell as f32;
-        let deep = lerp(80.0, 230.0, s.strength as f32 / 100.0);
-        let deep = ((deep * k) as i32).clamp(1, (w.min(h) / 3).max(1));
+        let full = (lerp(80.0, 230.0, s.strength as f32 / 100.0) * k).clamp(1.0, (w.min(h) as f32 / 3.0).max(1.0));
+        let deep = (full * room).ceil() as i32;
         // The middle of the notch, and whether it sits in the lower half.
         let x0 = (((s.bar.left + s.bar.right) / 2 - m.left) / cell).clamp(0, w) as f32;
         let flip = (s.bar.top + s.bar.bottom) / 2 > (m.top + m.bottom) / 2;
@@ -510,12 +562,26 @@ impl Field {
             down(x0, &|y| 2.0 * fw + fh + fh - y),
             down(fw - x0, &|y| fw + y),
         ];
-        Field { cell, w, h, deep, style: s.style, k, edges, lit: [deep; 4], profile: profile() }
+        Field {
+            cell,
+            w,
+            h,
+            deep,
+            full,
+            room,
+            reach: room,
+            style: s.style,
+            k,
+            edges,
+            lit: [deep; 4],
+            profile: profile(),
+        }
     }
 
     /// Sets the light of every line for this frame.
     fn light(&mut self, look: &Look, ink: &[[u32; 3]]) {
-        let (deep, k, longest) = (self.deep as f32, self.k, (self.w * 2 + self.h) as f32);
+        let (most, k, longest) = (self.deep as f32, self.k, (self.w * 2 + self.h) as f32);
+        let full = self.full * self.reach;
         let run = |t: f32, way: f32| {
             let soft = 420.0 * k;
             let p = clamp01(t / RUN_SECS);
@@ -531,13 +597,13 @@ impl Field {
                 let (height, gain, lean) = match look {
                     Look::Music(flow) => {
                         let v = clamp01(flow.push(l.place) + l.corner * 0.12);
-                        (lerp(0.24, 1.0, v), lerp(0.36, 1.0, v), flow.turn + v * 0.12)
+                        (lerp(0.24, 1.0, v), lerp(0.36, 1.0, v), flow.turn + v * 0.16)
                     }
                     Look::Still => (0.8, 1.0, 0.0),
                     Look::Run(t) => (0.8, run(*t, l.way), 0.0),
                 };
                 let share = share(l.way);
-                let height = (deep * height * lerp(0.3, 1.0, share)).max(1.0);
+                let height = (full * height * lerp(0.3, 1.0, share)).clamp(1.0, most);
                 l.slope = (65_536.0 / height) as u32;
                 l.gain = (gain * share * 256.0) as u32;
                 // The colors go once round the screen. They turn with the music
@@ -826,7 +892,7 @@ impl Drop for Strip {
 #[cfg(feature = "dev")]
 pub fn picture(s: &Scene, t: Option<f32>, flow: &Flow) -> Vec<u8> {
     let (w, h) = (s.monitor.right - s.monitor.left, s.monitor.bottom - s.monitor.top);
-    let mut f = Field::new(s);
+    let mut f = Field::new(s, reach(s));
     f.light(&t.map_or(Look::Music(flow), Look::Run), &ink(&s.colors));
     let mut out = vec![0u32; (w * h) as usize];
     f.paint(&mut out, (0, 0), w as usize, &grain());
@@ -848,6 +914,7 @@ mod tests {
             bar: RECT { left: x - 100, top: y, right: x + 100, bottom: y + 38 },
             playing: true,
             showcase: false,
+            small: false,
             away: false,
             song: 1,
             cover_due: false,
@@ -865,7 +932,7 @@ mod tests {
     }
 
     fn painted(s: &Scene, look: &Look) -> Vec<u32> {
-        let mut f = Field::new(s);
+        let mut f = Field::new(s, reach(s));
         f.light(look, &ink(&s.colors));
         let mut out = vec![0; 961 * 601];
         f.paint(&mut out, (0, 0), 961, &grain());
@@ -881,7 +948,7 @@ mod tests {
                 let flow = heard(&[1.0, 0.4, 0.8, 0.2, 0.9, 0.5], 60);
                 let look = Look::Music(&flow);
                 let whole = painted(&s, &look);
-                let mut f = Field::new(&s);
+                let mut f = Field::new(&s, reach(&s));
                 f.light(&look, &ink(&s.colors));
                 let mut seen = vec![0; whole.len()];
                 for (x, y, w, h) in f.rects() {
@@ -1037,6 +1104,27 @@ mod tests {
         assert!(e.shown > 0.2 && e.shown < 0.9, "{}", e.shown);
         live(&mut e, 1300);
         assert!(e.shown == 0.0 && e.strips.is_empty());
+    }
+
+    #[test]
+    fn makes_room_for_a_window_that_fills_the_screen() {
+        let mut e = Edge::new(HWND::default());
+        e.sync(beside(AROUND, 1, true));
+        live(&mut e, 1100);
+        let deep = |e: &Edge| e.field.as_ref().unwrap().deep;
+        let wide = deep(&e);
+        let mut s = beside(AROUND, 1, true);
+        s.small = true;
+        e.sync(s);
+        // On the way there it never leaves, and ends in smaller strips.
+        assert_eq!(live(&mut e, 400).0, 1.0);
+        assert!(e.reach > SMALL && e.reach < 1.0 && deep(&e) == wide);
+        assert_eq!(live(&mut e, 800).0, 1.0);
+        assert!(e.reach == SMALL && deep(&e) < wide / 2);
+        // And back.
+        e.sync(beside(AROUND, 1, true));
+        assert_eq!(live(&mut e, 1200).0, 1.0);
+        assert!(e.reach == 1.0 && deep(&e) == wide);
     }
 
     #[test]

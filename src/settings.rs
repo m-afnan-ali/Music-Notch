@@ -835,7 +835,7 @@ impl SettingsWin {
         } else {
             ""
         };
-        let rest = "It never blocks a click, and stays away while anything else is full screen.";
+        let rest = "It keeps small around maximized and split windows, and hides in full screen.";
         let mut y = rows[2].bottom + 10.0;
         for s in [what, app, listens, rest].into_iter().filter(|s| !s.is_empty()) {
             text(rt, gfx, b, &small, s, rect(CX + 2.0, y, CW - 4.0, 18.0), SUB, 1.0, LEAD);

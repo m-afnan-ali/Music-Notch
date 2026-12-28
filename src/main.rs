@@ -77,6 +77,8 @@ struct App {
     covered: bool,
     /// One of the chosen music apps fills that screen.
     showcase: bool,
+    /// The window in front there is maximized or in a split screen.
+    docked: bool,
     /// Names the chosen apps run under, and the choice they were looked up for.
     music_names: (Vec<String>, Vec<String>),
     settings: Option<SettingsWin>,
@@ -227,6 +229,7 @@ fn main() {
                 edge: edge::Edge::new(hwnd),
                 covered: false,
                 showcase: false,
+                docked: false,
                 music_names: Default::default(),
                 settings: None,
                 tour: None,
@@ -518,6 +521,12 @@ fn check_fullscreen(a: &mut App) {
     let mon = gfx::pick_monitor(&a.cfg);
     a.covered = (a.cfg.hide_fullscreen || a.cfg.edge_glow != edge::OFF) && fullscreen::active_on(&mon.rect);
     a.showcase = music_app_fills(a, &mon.rect);
+    a.docked = a.edge.is_used()
+        && apps::foreground_app().is_some_and(|(_, hwnd)| {
+            gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+                .is_some_and(|m| m.rect == mon.rect)
+                && tuck::is_docked(hwnd)
+        });
     let mut on = a.cfg.hide_fullscreen && a.covered;
     if !on {
         if let Some((path, hwnd)) = apps::foreground_app() {
@@ -584,6 +593,8 @@ fn edge_scene(a: &App) -> edge::Scene {
         bar,
         playing: t.active && t.playing,
         showcase: a.showcase,
+        // Someone works in that window: leave it more room.
+        small: !a.showcase && (a.docked || a.notch.is_covered()),
         // Never over anything else that is full screen, also when the notch may
         // stay there.
         away: a.notch.hidden || (!a.showcase && (a.covered || a.notch.is_suppressed())),
@@ -705,6 +716,7 @@ struct MenuInfo {
 
 unsafe fn show_menu(host: HWND) {
     let Some(info) = with_app(|a| {
+        a.notch.hold(true, &a.cfg);
         let last_exe = a
             .last_app
             .as_ref()
@@ -724,7 +736,10 @@ unsafe fn show_menu(host: HWND) {
         return;
     };
     let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-    let Ok(m) = CreatePopupMenu() else { return };
+    let Ok(m) = CreatePopupMenu() else {
+        with_app(|a| a.notch.hold(false, &a.cfg));
+        return;
+    };
     let _ = AppendMenuW(m, MF_STRING, 1, w!("Settings…"));
     let _ = AppendMenuW(m, MF_STRING, 7, w!("Welcome tour"));
     let _ = AppendMenuW(m, MF_STRING, 2, w!("Snap to top center"));
@@ -759,6 +774,7 @@ unsafe fn show_menu(host: HWND) {
     let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(m); // also destroys the submenu
     drop(labels);
+    with_app(|a| a.notch.hold(false, &a.cfg));
     with_app(|a| match cmd {
         1 => open_settings(a),
         7 => open_tour(a),
@@ -949,7 +965,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            with_app(|a| a.notch.mouse_leave());
+            with_app(|a| a.notch.mouse_leave(&a.cfg, tuck::position()));
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -1422,6 +1438,7 @@ fn glow_film(a: &App, dir: &str) {
         bar: RECT { left: 300, top: 0, right: 420, bottom: 19 },
         playing: true,
         showcase: false,
+        small: std::env::args().any(|a| a == "--small"),
         away: false,
         song: 1,
         cover_due: false,
@@ -1470,6 +1487,7 @@ fn bench(a: &mut App, dir: &str) {
         // A made-up beat, on strips beside the screen.
         let mut scene = edge_scene(a);
         (scene.playing, scene.showcase, scene.away) = (false, false, false);
+        scene.small = std::env::args().any(|a| a == "--small");
         for r in [&mut scene.monitor, &mut scene.bar] {
             (r.left, r.right) = (r.left - 9000, r.right - 9000);
         }

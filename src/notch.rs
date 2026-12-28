@@ -408,6 +408,10 @@ pub struct Notch {
     awake: bool,
     /// Opened from just beside the bar, where no mouse messages arrive.
     beside: bool,
+    /// Windows said the pointer left, but it is still here.
+    doubt: bool,
+    /// Our menu is open and has the mouse: stay as it is until it closes.
+    held: bool,
     /// The pointer left the bar: don't tuck before this.
     stay_until: Option<Instant>,
     tuck_ms: u32,
@@ -546,6 +550,8 @@ impl Notch {
             rest: None,
             awake: false,
             beside: false,
+            doubt: false,
+            held: false,
             stay_until: None,
             tuck_ms: 0,
             guessed: None,
@@ -672,7 +678,7 @@ impl Notch {
         let hover = self.force_hover.unwrap_or(self.hover);
         let now = Instant::now();
         self.covered = self.under.tucked(now);
-        let away = self.covered && !self.in_use(cfg, now);
+        let away = self.covered && if self.held { self.tucked } else { !self.in_use(cfg, now) };
         // The strip stays a strip while it fades out after the music.
         let was = self.tucked;
         self.set_tucked(away && (has || self.tucked), now);
@@ -764,7 +770,23 @@ impl Notch {
     pub fn untuck(&mut self, cfg: &Config) {
         self.under = tuck::Cover::default();
         (self.awake, self.rest, self.stay_until) = (false, None, None);
+        if std::mem::take(&mut self.doubt) {
+            self.mouse_leave(cfg, None);
+        }
         self.update_targets(cfg);
+    }
+
+    /// Our menu opens (or has closed).
+    pub fn hold(&mut self, on: bool, cfg: &Config) {
+        self.held = on;
+        if !on {
+            self.update_targets(cfg);
+        }
+    }
+
+    /// A maximized or split-screen window is under the bar.
+    pub fn is_covered(&self) -> bool {
+        self.covered
     }
 
     /// Whether something keeps it from tucking.
@@ -802,7 +824,7 @@ impl Notch {
     fn arm_tuck(&mut self, now: Instant) {
         let ms = |d: std::time::Duration| d.as_millis() as u32 + 1;
         let left = |t: Instant| t.checked_duration_since(now).map(ms);
-        let next = if self.beside {
+        let next = if self.beside || self.doubt {
             Some(50)
         } else if let Some(rest) = &self.rest {
             rest.next_ms(now)
@@ -825,7 +847,17 @@ impl Notch {
     /// The time set by `arm_tuck` has passed. `p` is where the mouse is now.
     pub fn tuck_timer(&mut self, p: Option<tuck::Pointer>, cfg: &Config) {
         let now = Instant::now();
+        if self.held {
+            return;
+        }
         let wake = self.wake_area(cfg);
+        if self.doubt {
+            let at = p.map(|p| (p.x, p.y));
+            if !self.pointer_on_it(cfg, at) {
+                self.mouse_leave(cfg, None); // now it really has
+            }
+            return;
+        }
         if self.beside {
             let inside =
                 |p: tuck::Pointer| (wake.left..wake.right).contains(&p.x) && (wake.top..wake.bottom).contains(&p.y);
@@ -3125,6 +3157,7 @@ impl Notch {
                 let _ = TrackMouseEvent(&mut tme);
             }
             self.tracking = true;
+            self.doubt = false; // it tells about the pointer again
         }
         if self.scrubbing {
             if let Some(f) = self.timeline_frac(lx, ly, true) {
@@ -3141,11 +3174,28 @@ impl Notch {
         }
     }
 
-    pub fn mouse_leave(&mut self) {
+    /// Whether a point of the screen is on the bar or the player.
+    fn pointer_on_it(&self, cfg: &Config, at: Option<(i32, i32)>) -> bool {
+        at.is_some_and(|(x, y)| {
+            let (x, y) = self.logical(x - self.pos.0 - self.shown.0, y - self.pos.1 - self.shown.1);
+            self.pill_contains(cfg, x, y)
+        })
+    }
+
+    /// Windows says the pointer left. `at` is where it is on the screen.
+    pub fn mouse_leave(&mut self, cfg: &Config, at: Option<(i32, i32)>) {
         if self.tucked {
             return;
         }
         self.tracking = false;
+        // Windows only notices a resting pointer when it moves. Until then it
+        // says at once that it left, and the notch would tuck, wake, open and
+        // tuck again for as long as the pointer rests there. So watch it here.
+        self.doubt = self.held || (self.covered && self.pointer_on_it(cfg, at));
+        if self.doubt {
+            self.arm_tuck(Instant::now());
+            return;
+        }
         self.mouse = None;
         self.in_eq = false;
         if !self.dragging && !self.scrubbing {
@@ -3881,7 +3931,7 @@ mod tests {
             assert!(!n.awake && n.hover && n.expand.target == 1.0, "y {y_off}");
             wait(&mut n, &gfx, &cfg, 600, on);
             assert!(n.expand.target == 1.0); // and stays
-            n.mouse_leave();
+            n.mouse_leave(&cfg, Some(AWAY));
             wait(&mut n, &gfx, &cfg, 250, AWAY);
             assert!(!n.tucked && n.expand.target == 1.0);
             let mut widths = Vec::new();
@@ -3891,6 +3941,57 @@ mod tests {
             }
             assert!(n.tucked && !widths.contains(&COLLAPSED.0), "{widths:?}"); // not via the bar
         }
+    }
+
+    #[test]
+    fn a_resting_pointer_never_makes_it_loop() {
+        // Windows says "left" right after it opened, though the pointer rests on it.
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        for expand_on_hover in [true, false] {
+            let cfg = Config { expand_on_hover, ..Default::default() };
+            let mut n = off_screen(&gfx, &cfg);
+            n.start_tuck(true, &cfg);
+            let on = (-29040, -29998);
+            wait(&mut n, &gfx, &cfg, 900, on);
+            assert!(!n.tucked && n.hover);
+            n.mouse_leave(&cfg, Some(on));
+            for _ in 0..15 {
+                wait(&mut n, &gfx, &cfg, 100, on);
+                assert!(!n.tucked && n.hover, "expand {expand_on_hover}");
+            }
+            // And it still goes when the pointer does, with no word from Windows.
+            wait(&mut n, &gfx, &cfg, 900, AWAY);
+            assert!(n.tucked && !n.hover, "expand {expand_on_hover}");
+        }
+    }
+
+    #[test]
+    fn stays_as_it_is_while_the_menu_is_open() {
+        start_com();
+        let gfx = Gfx::new().unwrap();
+        let cfg = Config::default();
+        let on = (-29040, -29998);
+        // Opened from the player: it stays open wherever the pointer goes.
+        let mut n = off_screen(&gfx, &cfg);
+        n.start_tuck(true, &cfg);
+        wait(&mut n, &gfx, &cfg, 900, on);
+        n.hold(true, &cfg);
+        n.mouse_leave(&cfg, Some(on));
+        for at in [on, AWAY, on] {
+            wait(&mut n, &gfx, &cfg, 500, at);
+            assert!(!n.tucked && n.hover);
+        }
+        n.hold(false, &cfg);
+        wait(&mut n, &gfx, &cfg, 900, AWAY);
+        assert!(n.tucked);
+        // Opened from the tray while tucked: the pointer on the menu wakes nothing.
+        n.hold(true, &cfg);
+        wait(&mut n, &gfx, &cfg, 1000, on);
+        assert!(n.tucked);
+        n.hold(false, &cfg);
+        wait(&mut n, &gfx, &cfg, 900, on);
+        assert!(!n.tucked);
     }
 
     #[test]

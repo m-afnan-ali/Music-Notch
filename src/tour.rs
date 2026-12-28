@@ -537,7 +537,7 @@ impl Tour {
 
     pub fn practice_leave(&mut self) {
         if let Some(p) = self.practice.as_mut() {
-            p.notch.mouse_leave();
+            p.notch.mouse_leave(&p.cfg, None);
         }
     }
 
