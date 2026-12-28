@@ -9,6 +9,7 @@ mod change;
 mod clock;
 mod config;
 mod cover;
+mod edge;
 mod fullscreen;
 mod gfx;
 mod hints;
@@ -71,6 +72,9 @@ struct App {
     cfg: Config,
     gfx: Gfx,
     notch: Notch,
+    edge: edge::Edge,
+    /// Something full screen is in front on the notch's screen.
+    covered: bool,
     settings: Option<SettingsWin>,
     tour: Option<Tour>,
     media: Media,
@@ -216,6 +220,8 @@ fn main() {
                 cfg,
                 gfx,
                 notch,
+                edge: edge::Edge::new(hwnd),
+                covered: false,
                 settings: None,
                 tour: None,
                 media,
@@ -385,9 +391,20 @@ fn apply(a: &mut App, act: Action) {
                 Sl::Y => a.cfg.y_off = v,
                 Sl::Scale => a.cfg.scale = v,
                 Sl::Opacity => a.cfg.opacity = v,
+                Sl::Edge => a.cfg.edge_strength = v,
             }
             if done {
                 save(a);
+            }
+            if sl == Sl::Edge {
+                sync_edge(a);
+                if done || a.cfg.edge_glow != edge::SONGS {
+                    a.edge.sample();
+                }
+                if let Some(s) = &a.settings {
+                    s.ui.invalidate();
+                }
+                return;
             }
         }
         Action::Anchor(i) => {
@@ -405,6 +422,12 @@ fn apply(a: &mut App, act: Action) {
             a.cfg.timeline = i.clamp(0, 2);
             save(a);
         }
+        Action::Edge(i) => {
+            a.cfg.edge_glow = i.clamp(0, 3);
+            save(a);
+            sync_edge(a);
+            a.edge.sample();
+        }
         Action::Accent(i) => {
             a.cfg.accent_cover = i == 1;
             save(a);
@@ -421,13 +444,12 @@ fn apply(a: &mut App, act: Action) {
             match i {
                 0 => a.cfg.expand_on_hover ^= true,
                 1 => a.cfg.hide_when_idle ^= true,
-                2 => a.cfg.glow ^= true,
+                2 => a.cfg.tuck ^= true,
                 3 => a.cfg.animate_bars ^= true,
                 4 => a.cfg.locked ^= true,
                 5 => a.cfg.scroll_volume ^= true,
                 6 => a.cfg.hide_fullscreen ^= true,
                 7 => a.cfg.peek_on_change ^= true,
-                10 => a.cfg.tuck ^= true,
                 9 => {
                     a.cfg.toggle_only_my_apps();
                     follow(a);
@@ -487,7 +509,8 @@ fn apply(a: &mut App, act: Action) {
 /// "always hide over" list, when they're in front on the notch's screen.
 fn check_fullscreen(a: &mut App) {
     let mon = gfx::pick_monitor(&a.cfg);
-    let mut on = a.cfg.hide_fullscreen && fullscreen::active_on(&mon.rect);
+    a.covered = (a.cfg.hide_fullscreen || a.cfg.edge_glow != edge::OFF) && fullscreen::active_on(&mon.rect);
+    let mut on = a.cfg.hide_fullscreen && a.covered;
     if !on {
         if let Some((path, hwnd)) = apps::foreground_app() {
             let same_screen = gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
@@ -509,6 +532,27 @@ fn check_fullscreen(a: &mut App) {
     // First, so it comes back as a strip if that's what it will be.
     watch_windows(a, on, a.notch.track.active);
     a.notch.set_suppressed(on, &a.gfx, &a.cfg);
+    sync_edge(a);
+}
+
+/// Tells the glow around the screen what's going on.
+fn sync_edge(a: &mut App) {
+    let (bar, monitor) = a.notch.bar_on_screen(&a.cfg);
+    let (colors, cover_due) = a.notch.cover_colors();
+    let t = &a.notch.track;
+    a.edge.sync(edge::Scene {
+        style: a.cfg.edge_glow,
+        strength: a.cfg.edge_strength,
+        monitor,
+        k: gfx::pick_monitor(&a.cfg).dpi as f32 / 96.0,
+        bar,
+        playing: t.active && t.playing,
+        // Never over anything full screen, also when the notch may stay there.
+        away: a.covered || a.notch.hidden || a.notch.is_suppressed(),
+        song: t.key,
+        cover_due,
+        colors,
+    });
 }
 
 /// Starts or stops watching the windows under the notch. Stopping always
@@ -582,6 +626,7 @@ fn refresh_notch(a: &mut App) {
     }
     a.notch.update_targets(&a.cfg);
     a.notch.render(&a.gfx, &a.cfg);
+    sync_edge(a);
     if let Some(s) = &a.settings {
         s.ui.invalidate();
     }
@@ -768,7 +813,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
-                        a.notch.restack_glow();
+                        a.edge.restack();
                     }
                 }
                 notch::T_TUCK => a.notch.tuck_timer(tuck::pointer(), &a.cfg),
@@ -797,6 +842,10 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 a.notch.on_frame(&a.gfx, &a.cfg);
                 serve_hints(a);
             });
+            return LRESULT(0);
+        }
+        edge::WM_APP_EDGE => {
+            with_app(|a| a.edge.frame());
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
@@ -842,6 +891,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 watch_windows(a, a.notch.is_suppressed(), t.active);
                 a.notch.on_media(&a.gfx, &a.cfg, t);
+                sync_edge(a);
             });
             if done.is_none() {
                 let _ = PostMessageW(Some(hwnd), msg, wp, lp); // busy - try again shortly
@@ -1216,6 +1266,11 @@ fn snapshot(a: &mut App) {
         unsafe { PostQuitMessage(0) };
         return;
     }
+    if std::env::args().any(|x| x == "--glow") {
+        glow_pictures(a, &dir);
+        unsafe { PostQuitMessage(0) };
+        return;
+    }
     let demo = std::env::args().any(|x| x == "--demo");
     // Demo screenshots use default settings rather than the user's own (never saved;
     // the app quits right after).
@@ -1284,10 +1339,17 @@ fn snapshot(a: &mut App) {
     if demo {
         s.set_startup(false);
     }
-    for (page, name) in
-        ["settings", "settings-apps", "settings-appearance", "settings-position", "settings-controls", "settings-about"]
-            .into_iter()
-            .enumerate()
+    for (page, name) in [
+        "settings",
+        "settings-apps",
+        "settings-appearance",
+        "settings-glow",
+        "settings-position",
+        "settings-controls",
+        "settings-about",
+    ]
+    .into_iter()
+    .enumerate()
     {
         s.show_page(page);
         let _ = s.save_png(&a.gfx, &shown_cfg, &format!("{dir}\\{name}.png"));
@@ -1304,7 +1366,43 @@ fn snapshot(a: &mut App) {
     unsafe { PostQuitMessage(0) };
 }
 
-/// `--snapshot <dir> --bench [0-2 | closed | tucked]`: plays a demo song in the
+/// `--snapshot <dir> --glow`: the light around the screen as raw 1920 x 1200
+/// BGRA pictures, without showing it.
+#[cfg(feature = "dev")]
+fn glow_pictures(a: &App, dir: &str) {
+    let colors = [
+        [[0.93, 0.28, 0.52], [0.52, 0.30, 0.95], [1.0, 0.55, 0.38]],
+        [[0.10, 0.75, 0.88], [0.20, 0.88, 0.60], [0.25, 0.45, 0.95]],
+        [gfx::DEFAULT_ACCENT; 3],
+    ];
+    for (style, t, level, c, name) in [
+        (edge::AROUND, None, 0.0, 0, "around-quiet"),
+        (edge::AROUND, None, 1.0, 0, "around-loud"),
+        (edge::AROUND, None, 1.0, 2, "around-grey"),
+        (edge::NOTCH, None, 0.0, 1, "notch-quiet"),
+        (edge::NOTCH, None, 1.0, 1, "notch-loud"),
+        (edge::SONGS, Some(0.15), 0.0, 0, "song-1"),
+        (edge::SONGS, Some(0.35), 0.0, 0, "song-2"),
+        (edge::SONGS, Some(0.6), 0.0, 0, "song-3"),
+        (edge::SONGS, Some(1.2), 0.0, 0, "song-4"),
+    ] {
+        let s = edge::Scene {
+            style,
+            strength: a.cfg.edge_strength,
+            monitor: RECT { left: 0, top: 0, right: 1920, bottom: 1200 },
+            k: 1.25,
+            bar: RECT { left: 760, top: 0, right: 1160, bottom: 48 },
+            playing: true,
+            away: false,
+            song: 1,
+            cover_due: false,
+            colors: colors[c],
+        };
+        let _ = std::fs::write(format!("{dir}\\{name}.bgra"), edge::picture(&s, t, level));
+    }
+}
+
+/// `--snapshot <dir> --bench [0-2 | closed | tucked | edge0-edge3]`: plays a demo song in the
 /// open player (with that timeline style), on the closed bar or on the strip for
 /// 15 s, and writes how much CPU it took. The notch sits beside the screen, so it neither covers anything nor meets the mouse.
 #[cfg(feature = "dev")]
@@ -1321,22 +1419,35 @@ fn bench(a: &mut App, dir: &str) {
     let what = std::env::args().next_back().unwrap_or_default();
     let timeline = what.parse().unwrap_or(0);
     a.cfg = Config { x_off: -9000, timeline, ..Default::default() };
+    if let Some(style) = what.strip_prefix("edge") {
+        // This one has to be on the screen: that's where its cost is.
+        a.cfg = Config { edge_glow: style.parse().unwrap_or(0), ..Default::default() };
+    }
     a.notch.reposition(&a.cfg);
     a.notch.demo(&a.gfx, &a.cfg);
     a.notch.skip_name_intro();
-    a.notch.force_hover = Some(!matches!(what.as_str(), "closed" | "tucked"));
+    a.notch.force_hover = Some(!matches!(what.as_str(), "closed" | "tucked") && !what.starts_with("edge"));
     if what == "tucked" {
         a.notch.start_tuck(true, &a.cfg);
         a.watch = Some(tuck::Watch::new(a.notch.hwnd, WM_APP_WINDOWS));
         look_under(a);
     }
     a.notch.update_targets(&a.cfg);
-    let run = |a: &mut App, secs| {
+    if what.starts_with("edge") {
+        sync_edge(a);
+    }
+    let mut longest = 0.0f64;
+    let mut run = |a: &mut App, secs| {
         let (end, mut frames) = (Instant::now() + Duration::from_secs(secs), 0);
         let mut msg = MSG::default();
         while Instant::now() < end && unsafe { GetMessageW(&mut msg, Some(a.notch.hwnd), 0, 0) }.as_bool() {
             match msg.message {
                 notch::WM_APP_FRAME => a.notch.on_frame(&a.gfx, &a.cfg),
+                edge::WM_APP_EDGE => {
+                    let at = Instant::now();
+                    a.edge.frame();
+                    longest = longest.max(at.elapsed().as_secs_f64() * 1e3);
+                }
                 WM_TIMER if msg.wParam.0 == notch::T_ANIM => a.notch.tick(&a.gfx, &a.cfg),
                 WM_TIMER if msg.wParam.0 == notch::T_TUCK => a.notch.tuck_timer(tuck::pointer(), &a.cfg),
                 WM_APP_WINDOWS => look_soon(a.notch.hwnd),
@@ -1352,8 +1463,17 @@ fn bench(a: &mut App, dir: &str) {
     };
     run(a, 3); // opening, colors and memory settle first
     let (before, at) = (cpu_ms(), Instant::now());
-    let frames = run(a, 15);
+    let frames = if what == "edge3" {
+        // Five new songs in a row.
+        (0..5).fold(0, |n, _| {
+            a.edge.sample();
+            n + run(a, 3)
+        })
+    } else {
+        run(a, 15)
+    };
     let secs = at.elapsed().as_secs_f64();
-    let line = format!("{:.2}% of one core, {:.1} fps", (cpu_ms() - before) / secs / 10.0, frames as f64 / secs);
+    let cpu = (cpu_ms() - before) / secs / 10.0;
+    let line = format!("{cpu:.2}% of one core, {:.1} fps, longest glow frame {longest:.1} ms", frames as f64 / secs);
     let _ = std::fs::write(format!("{dir}\\bench.txt"), line);
 }

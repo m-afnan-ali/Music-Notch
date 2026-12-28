@@ -56,6 +56,7 @@ pub enum Sl {
     Y,
     Scale,
     Opacity,
+    Edge,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +66,7 @@ pub enum Hit {
     View(i32),
     Timeline(i32),
     Accent(i32),
+    Edge(i32),
     Slider(Sl),
     Toggle(usize),
     Snap,
@@ -85,6 +87,7 @@ pub enum Action {
     View(i32),
     Timeline(i32),
     Accent(i32),
+    Edge(i32),
     Toggle(usize),
     Snap,
     Monitor(i32),
@@ -107,10 +110,10 @@ struct AppRow {
 }
 
 /// Switch labels and descriptions, by the index `toggle_value` and `main` use.
-const TOGGLES: [(&str, &str); 11] = [
+const TOGGLES: [(&str, &str); 10] = [
     ("Expand on hover", "When off, hovering shows compact controls instead"),
     ("Hide when nothing is playing", "The notch disappears until media starts"),
-    ("Glow under the notch", "A faint light in the accent color while music plays"),
+    ("Tuck over maximized and split windows", "Shrinks to a thin strip so your tabs stay free"),
     ("Animated equalizer", "Turn off to save CPU. The waveform is then just a pattern"),
     ("Lock position", "Prevents dragging the notch by accident"),
     ("Scroll for volume", "Scroll over the notch to change the player's volume"),
@@ -118,14 +121,14 @@ const TOGGLES: [(&str, &str); 11] = [
     ("Peek on track change", "Briefly shows the title of the new song"),
     ("Start with Windows", "Opens Music Notch when you sign in"),
     ("Only show my music apps", "Apps you leave out never appear on the notch"),
-    ("Tuck over maximized and split windows", "Shrinks to a thin strip so your tabs stay free"),
 ];
 
 /// Sidebar pages: name and Segoe Fluent / MDL2 icon glyph.
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
     ("General", "\u{E713}"),
     ("Apps", "\u{E8D6}"),
     ("Appearance", "\u{E790}"),
+    ("Screen glow", "\u{E706}"),
     ("Position", "\u{E7F4}"),
     ("Controls", "\u{E962}"),
     ("About", "\u{E946}"),
@@ -153,7 +156,7 @@ pub struct SettingsWin {
     fonts: Option<Fonts>,
     /// The app icon, made for one render target (keyed by its pointer).
     icon: Option<(usize, ID2D1Bitmap)>,
-    tracks: [D2D_RECT_F; 4],
+    tracks: [D2D_RECT_F; 5],
     active: Option<Sl>,
     page: usize,
     nav: Spring,
@@ -161,7 +164,8 @@ pub struct SettingsWin {
     seg_view: Spring,
     seg_tl: Spring,
     seg_acc: Spring,
-    tog: [Spring; 11],
+    seg_edge: Spring,
+    tog: [Spring; 10],
     rows: Vec<AppRow>,
     /// How far the app list is scrolled, and where its bar was grabbed.
     scroll: f32,
@@ -176,14 +180,13 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
     match i {
         0 => cfg.expand_on_hover,
         1 => cfg.hide_when_idle,
-        2 => cfg.glow,
+        2 => cfg.tuck,
         3 => cfg.animate_bars,
         4 => cfg.locked,
         5 => cfg.scroll_volume,
         6 => cfg.hide_fullscreen,
         7 => cfg.peek_on_change,
         9 => cfg.only_my_apps,
-        10 => cfg.tuck,
         _ => startup,
     }
 }
@@ -191,7 +194,7 @@ pub fn toggle_value(cfg: &Config, startup: bool, i: usize) -> bool {
 impl SettingsWin {
     fn blank(ui: Panel<Hit>, cfg: &Config) -> Self {
         let startup = crate::config::autostart::enabled();
-        let mut tog = [Spring::new(0.0, 260.0); 11];
+        let mut tog = [Spring::new(0.0, 260.0); 10];
         for (i, t) in tog.iter_mut().enumerate() {
             let v = if toggle_value(cfg, startup, i) { 1.0 } else { 0.0 };
             t.reset(v, v);
@@ -200,7 +203,7 @@ impl SettingsWin {
             ui,
             fonts: None,
             icon: None,
-            tracks: [D2D_RECT_F::default(); 4],
+            tracks: [D2D_RECT_F::default(); 5],
             active: None,
             page: 0,
             nav: Spring::new(0.0, 320.0),
@@ -208,6 +211,7 @@ impl SettingsWin {
             seg_view: Spring::new(cfg.idle_view as f32, 260.0),
             seg_tl: Spring::new(cfg.timeline as f32, 260.0),
             seg_acc: Spring::new(if cfg.accent_cover { 1.0 } else { 0.0 }, 260.0),
+            seg_edge: Spring::new(cfg.edge_glow as f32, 260.0),
             tog,
             rows: Vec::new(),
             scroll: 0.0,
@@ -306,6 +310,7 @@ impl SettingsWin {
             || !self.seg_view.settled()
             || !self.seg_tl.settled()
             || !self.seg_acc.settled()
+            || !self.seg_edge.settled()
             || self.tog.iter().any(|t| !t.settled())
             || self.rows.iter().any(|r| !r.on.settled())
     }
@@ -319,6 +324,7 @@ impl SettingsWin {
         self.seg_view.step(dt);
         self.seg_tl.step(dt);
         self.seg_acc.step(dt);
+        self.seg_edge.step(dt);
         for t in self.tog.iter_mut().chain(self.rows.iter_mut().map(|r| &mut r.on)) {
             t.step(dt);
         }
@@ -617,8 +623,9 @@ impl SettingsWin {
             0 => self.page_general(rt, gfx, b, cfg, y0),
             1 => self.page_apps(rt, gfx, b, cfg, y0),
             2 => self.page_appearance(rt, gfx, b, cfg, y0),
-            3 => self.page_position(rt, gfx, b, cfg, y0),
-            4 => self.page_controls(rt, gfx, b, cfg, y0),
+            3 => self.page_glow(rt, gfx, b, cfg, y0),
+            4 => self.page_position(rt, gfx, b, cfg, y0),
+            5 => self.page_controls(rt, gfx, b, cfg, y0),
             _ => self.page_about(rt, gfx, b, y0),
         }
         if cfg.save_failed {
@@ -759,7 +766,7 @@ impl SettingsWin {
         self.switch_row(rt, gfx, b, cfg, 8, rows[0]);
         let y = self.heading(rt, gfx, b, "Visibility", rows[0].bottom + 24.0);
         let rows = self.card(rt, b, y, &[64.0; 4]);
-        for (row, i) in rows.into_iter().zip([1, 10, 6, 7]) {
+        for (row, i) in rows.into_iter().zip([1, 2, 6, 7]) {
             self.switch_row(rt, gfx, b, cfg, i, row);
         }
     }
@@ -792,10 +799,37 @@ impl SettingsWin {
         let v = self.seg_acc.value;
         self.segmented(rt, gfx, b, seg(rows[4]), &["Orange", "From cover"], v, Hit::Accent);
 
-        let y = self.heading(rt, gfx, b, "Light and motion", rows[4].bottom + 24.0);
-        let rows = self.card(rt, b, y, &[60.0, 60.0]);
-        self.switch_row(rt, gfx, b, cfg, 2, rows[0]);
-        self.switch_row(rt, gfx, b, cfg, 3, rows[1]);
+        let y = self.heading(rt, gfx, b, "Motion", rows[4].bottom + 24.0);
+        let rows = self.card(rt, b, y, &[60.0]);
+        self.switch_row(rt, gfx, b, cfg, 3, rows[0]);
+    }
+
+    unsafe fn page_glow(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, cfg: &Config, y: f32) {
+        let on = cfg.edge_glow != 0;
+        let rows = self.card(rt, b, y, if on { &[96.0, 52.0] } else { &[96.0] });
+        let r = rows[0];
+        let label = D2D_RECT_F { bottom: r.top + 48.0, ..r };
+        self.row_label(rt, gfx, b, label, "Light around the screen, in the cover's colors", "", CW - 40.0);
+        self.seg_edge.target = cfg.edge_glow as f32;
+        let v = self.seg_edge.value;
+        let seg = rect(r.left + 18.0, r.top + 48.0, CW - 36.0, 32.0);
+        self.segmented(rt, gfx, b, seg, &["Off", "All around", "From the notch", "New songs only"], v, Hit::Edge);
+        if on {
+            self.row_label(rt, gfx, b, rows[1], "Strength", "", 160.0);
+            self.slider(rt, gfx, b, cfg, Sl::Edge, rows[1]);
+        }
+        let Some(small) = self.font(|f| &f.small) else { return };
+        let what = match cfg.edge_glow {
+            1 => "Glows along every edge and follows how loud the music is.",
+            2 => "Brightest at the notch, fading down the sides. Follows how loud the music is.",
+            3 => "Runs once around the screen when a song starts, then disappears.",
+            _ => "Pick a style to see it.",
+        };
+        let mut y = rows[rows.len() - 1].bottom + 10.0;
+        for s in [what, "It never blocks a click, and stays away while something is full screen."] {
+            text(rt, gfx, b, &small, s, rect(CX + 2.0, y, CW - 4.0, 18.0), SUB, 1.0, LEAD);
+            y += 20.0;
+        }
     }
 
     unsafe fn page_position(
@@ -971,6 +1005,7 @@ impl SettingsWin {
             }
             Sl::Scale => (70, 160),
             Sl::Opacity => (30, 100),
+            Sl::Edge => (10, 100),
         }
     }
 
@@ -1046,6 +1081,7 @@ impl SettingsWin {
             Hit::View(i) => Action::View(i),
             Hit::Timeline(i) => Action::Timeline(i),
             Hit::Accent(i) => Action::Accent(i),
+            Hit::Edge(i) => Action::Edge(i),
             Hit::Toggle(i) => Action::Toggle(i),
             Hit::Snap => Action::Snap,
             Hit::MonPrev => Action::Monitor(-1),
@@ -1084,5 +1120,6 @@ fn slider_value(cfg: &Config, sl: Sl) -> i32 {
         Sl::Y => cfg.y_off,
         Sl::Scale => cfg.scale,
         Sl::Opacity => cfg.opacity,
+        Sl::Edge => cfg.edge_strength,
     }
 }

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Screen glow**: light around the screen in the cover's colors. All around, From the notch, or New songs only. Off until you pick one in Settings → Screen glow.
+
+### Removed
+- The small glow under the notch.
+
 ## [2.2.1] - 2026-12-22
 
 ### Fixed

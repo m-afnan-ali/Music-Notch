@@ -45,15 +45,15 @@ pub const WM_APP_FRAME: u32 = WM_APP + 4;
 /// Mode 0 = stopped (the thread sleeps), 1 = 60 fps for motion, 2 = 30 fps for
 /// the always-running bars and scrolling title (keeps idle CPU low), 3 = the
 /// notch is gone and the thread ends.
-struct FrameClock {
+pub struct FrameClock {
     mode: std::sync::atomic::AtomicU8,
-    pending: std::sync::atomic::AtomicBool,
+    pub pending: std::sync::atomic::AtomicBool,
     lock: std::sync::Mutex<()>,
     wake: std::sync::Condvar,
 }
 
 impl FrameClock {
-    fn start(hwnd: HWND) -> std::sync::Arc<Self> {
+    pub fn start(hwnd: HWND, msg: u32) -> std::sync::Arc<Self> {
         use std::sync::atomic::Ordering::*;
         let c = std::sync::Arc::new(FrameClock {
             mode: Default::default(),
@@ -93,14 +93,14 @@ impl FrameClock {
                 let lost = last.elapsed() > std::time::Duration::from_millis(250);
                 if !c2.pending.swap(true, AcqRel) || lost {
                     last = Instant::now();
-                    let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), WM_APP_FRAME, WPARAM(0), LPARAM(0)) };
+                    let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), msg, WPARAM(0), LPARAM(0)) };
                 }
             }
         });
         c
     }
 
-    fn set(&self, mode: u8) {
+    pub fn set(&self, mode: u8) {
         use std::sync::atomic::Ordering::*;
         if self.mode.swap(mode, AcqRel) != mode && mode != 0 {
             let _g = self.lock.lock().unwrap();
@@ -159,10 +159,6 @@ const HINT_IN_MS: f32 = 140.0;
 const HINT_OUT_MS: f32 = 100.0;
 /// With reduced motion a new size fades in over this long.
 const DIP_MS: f32 = 150.0;
-/// How far the glow reaches past the notch (logical px).
-const GLOW_H: f32 = 64.0;
-/// The glow starts this far behind the notch, so its brightest part is hidden.
-const GLOW_TUCK: f32 = 12.0;
 
 #[derive(Clone)]
 struct Fonts {
@@ -319,7 +315,6 @@ pub struct Notch {
     wave_seed: f32,
     /// Record rotation (radians) while the player is open and playing.
     spin: f32,
-    glow: Glow,
     // audio + visualizer
     meter: Meter,
     has_meter: bool,
@@ -481,7 +476,6 @@ impl Notch {
             wave: Wave::new(),
             wave_seed: 0.0,
             spin: 0.0,
-            glow: Glow::new(hwnd),
             meter: Meter::new(),
             has_meter: false,
             level: 0.0,
@@ -563,7 +557,7 @@ impl Notch {
             dragging: false,
             buttons: Vec::new(),
             hidden: false,
-            clock: FrameClock::start(hwnd),
+            clock: FrameClock::start(hwnd, WM_APP_FRAME),
             suppressed: false,
             win_shown: false,
             anim_bars: true,
@@ -901,14 +895,6 @@ impl Notch {
         }
     }
 
-    fn glow_color(&self) -> [f32; 3] {
-        if self.cover_accent {
-            readable(self.palette[1])
-        } else {
-            ORANGE
-        }
-    }
-
     /// The timeline's playhead.
     fn head_color(&self, a: f32) -> D2D1_COLOR_F {
         if self.cover_accent {
@@ -923,6 +909,11 @@ impl Notch {
         self.palette_target = self.picture().px.as_ref().map_or([DEFAULT_ACCENT; 3], |(px, n)| palette(px, *n));
         self.cover_accent = cfg.accent_cover;
         self.kick();
+    }
+
+    /// The cover's colors, and whether the current song's cover is still due.
+    pub fn cover_colors(&self) -> ([[f32; 3]; 3], bool) {
+        (self.palette_target, self.new_song.is_some())
     }
 
     fn picture(&self) -> &Picture {
@@ -1515,7 +1506,6 @@ impl Notch {
 
     fn render_frame(&mut self, gfx: &Gfx, cfg: &Config, partial: bool) {
         if self.hidden || self.suppressed || !self.ensure_surface() {
-            self.glow.hide();
             return;
         }
         self.ensure_fonts(gfx);
@@ -1633,9 +1623,6 @@ impl Notch {
                 ULW_ALPHA,
             );
             self.sync_shown();
-            if !partial {
-                self.update_glow(cfg);
-            }
         }
     }
 
@@ -1667,46 +1654,6 @@ impl Notch {
         }
     }
 
-    /// The glow follows the notch: below it, or above when it opens upward.
-    fn update_glow(&mut self, cfg: &Config) {
-        let amount = if cfg.glow && self.win_shown {
-            let e = clamp01(self.expand.value);
-            (0.34 + 0.12 * e)
-                * (1.0 - clamp01(self.tuck.value))
-                * clamp01(self.play.value)
-                * clamp01(self.presence.value)
-                * clamp01(self.vis.value)
-                * self.dip()
-                * cfg.opacity as f32
-                / 100.0
-        } else {
-            0.0
-        };
-        let (k, r, pad) = (self.k, self.pill_rect(cfg), 40.0);
-        let mut x = self.pos.0 + ((r.left - pad) * k).round() as i32;
-        let mut w = ((r.right - r.left + pad * 2.0) * k).round() as i32;
-        let h = (GLOW_H * k).round() as i32;
-        let y = if self.grow_up {
-            self.pos.1 + ((r.top + GLOW_TUCK - GLOW_H) * k).round() as i32
-        } else {
-            self.pos.1 + ((r.bottom - GLOW_TUCK) * k).round() as i32
-        };
-        // Stay on the notch's own screen (or the tour's practice screen).
-        let mut cx = w as f32 / 2.0;
-        let mon = self.mon_rect;
-        if x < mon.left {
-            cx -= (mon.left - x) as f32;
-            w -= mon.left - x;
-            x = mon.left;
-        }
-        w = w.min(mon.right - x);
-        // Narrower than the notch, so it has faded out before the corners and
-        // reads as light from under the middle rather than a band.
-        let rx = (r.right - r.left) * 0.3 * k;
-        let ry = lerp(30.0, 40.0, clamp01(self.expand.value)) * k;
-        self.glow.update(self.hwnd, (x, y, w, h), (cx, rx, ry), !self.grow_up, self.glow_color(), amount);
-    }
-
     /// Shown only when it has something to show. A fully faded-out notch is
     /// really hidden, not just transparent: an invisible always-on-top window
     /// still sits over fullscreen games.
@@ -1723,9 +1670,6 @@ impl Notch {
             }
             self.win_shown = want;
         }
-        if !want {
-            self.glow.hide();
-        }
     }
 
     pub fn is_suppressed(&self) -> bool {
@@ -1734,11 +1678,6 @@ impl Notch {
 
     pub fn is_shown(&self) -> bool {
         self.win_shown
-    }
-
-    /// Keeps the glow just under the notch after the notch was raised again.
-    pub fn restack_glow(&self) {
-        self.glow.restack(self.hwnd);
     }
 
     /// Steps aside for (or comes back after) a fullscreen app.
@@ -3536,225 +3475,6 @@ impl Drop for Notch {
                 let _ = DeleteObject(self.dib.into());
             }
             let _ = DeleteDC(self.memdc);
-        }
-    }
-}
-
-/// A faint light under the notch. It lives in its own window that clicks pass
-/// straight through, so it never blocks what's below (like browser tabs).
-struct Glow {
-    hwnd: HWND,
-    dc: HDC,
-    dib: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
-    size: (i32, i32),
-    key: [i32; 11],
-    shown: bool,
-}
-
-unsafe extern "system" fn glow_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    DefWindowProcW(h, m, w, l)
-}
-
-impl Glow {
-    fn new(notch: HWND) -> Self {
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        unsafe {
-            let hinst = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(glow_proc),
-                hInstance: hinst,
-                lpszClassName: w!("MusicNotchGlow"),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("MusicNotchGlow"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                // The tour's practice notch belongs to the tour window; so does its glow,
-                // which keeps the two together when that window comes forward.
-                GetWindow(notch, GW_OWNER).ok(),
-                None,
-                Some(hinst),
-                None,
-            )
-            .unwrap_or_default();
-            Glow {
-                hwnd,
-                dc: CreateCompatibleDC(None),
-                dib: HBITMAP::default(),
-                old: HGDIOBJ::default(),
-                bits: null_mut(),
-                size: (0, 0),
-                key: [0; 11],
-                shown: false,
-            }
-        }
-    }
-
-    fn hide(&mut self) {
-        if self.shown {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            self.shown = false;
-        }
-    }
-
-    fn surface(&mut self, w: i32, h: i32) -> bool {
-        if !self.bits.is_null() && self.size == (w, h) {
-            return true;
-        }
-        unsafe {
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = null_mut();
-            let Ok(dib) = CreateDIBSection(Some(self.dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                return false;
-            };
-            let prev = SelectObject(self.dc, dib.into());
-            if self.old.is_invalid() {
-                self.old = prev;
-            }
-            if !self.dib.is_invalid() {
-                let _ = DeleteObject(self.dib.into());
-            }
-            self.dib = dib;
-            self.bits = bits as *mut u8;
-            self.size = (w, h);
-        }
-        true
-    }
-
-    /// Paints a soft oval of `color` fading away from the notch's edge and
-    /// shows it just under the notch window in the z-order.
-    fn update(
-        &mut self,
-        owner: HWND,
-        (x, y, w, h): (i32, i32, i32, i32),
-        (cx, rx, ry): (f32, f32, f32),
-        down: bool,
-        color: [f32; 3],
-        amount: f32,
-    ) {
-        if amount < 0.004 || w <= 0 || h <= 0 || self.hwnd.is_invalid() {
-            self.hide();
-            return;
-        }
-        let q = |v: f32| (v * 255.0) as i32;
-        let key = [
-            x,
-            y,
-            w,
-            h,
-            (rx * 4.0) as i32 + ((cx * 4.0) as i32) * 4096,
-            (ry * 8.0) as i32,
-            down as i32,
-            q(amount * 4.0),
-            q(color[0]),
-            q(color[1]),
-            q(color[2]),
-        ];
-        if self.shown && key == self.key {
-            return;
-        }
-        if !self.surface(w, h) {
-            return;
-        }
-        self.key = key;
-        unsafe {
-            let _ = GdiFlush();
-            let gx: Vec<f32> = (0..w)
-                .map(|px| {
-                    let d = (px as f32 + 0.5 - cx) / rx.max(1.0);
-                    (-d * d * 2.0).exp()
-                })
-                .collect();
-            for py in 0..h {
-                let fy = if down { py as f32 + 0.5 } else { h as f32 - py as f32 - 0.5 };
-                let d = fy / ry.max(1.0);
-                let gy = (-d * d * 1.6).exp() * amount;
-                let row = self.bits.add(py as usize * w as usize * 4);
-                for (px, g) in gx.iter().enumerate() {
-                    let i = gy * g;
-                    let p = row.add(px * 4);
-                    *p = (color[2] * i * 255.0) as u8;
-                    *p.add(1) = (color[1] * i * 255.0) as u8;
-                    *p.add(2) = (color[0] * i * 255.0) as u8;
-                    *p.add(3) = (i * 255.0) as u8;
-                }
-            }
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&POINT { x, y }),
-                Some(&SIZE { cx: w, cy: h }),
-                Some(self.dc),
-                Some(&POINT { x: 0, y: 0 }),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            if !self.shown {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(owner),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                self.shown = true;
-            }
-        }
-    }
-
-    /// Back under the notch after the notch was raised to the top again.
-    fn restack(&self, owner: HWND) {
-        if self.shown {
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(owner), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
-    }
-}
-
-impl Drop for Glow {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-            if !self.old.is_invalid() {
-                SelectObject(self.dc, self.old);
-            }
-            if !self.dib.is_invalid() {
-                let _ = DeleteObject(self.dib.into());
-            }
-            let _ = DeleteDC(self.dc);
         }
     }
 }

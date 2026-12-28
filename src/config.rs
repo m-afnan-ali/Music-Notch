@@ -21,8 +21,11 @@ pub struct Config {
     pub hide_when_idle: bool,
     /// Accent color: false = the brand orange, true = picked from the cover.
     pub accent_cover: bool,
-    /// A faint light under the notch in the accent color while music plays.
-    pub glow: bool,
+    /// Light around the screen: 0 = off, 1 = all around, 2 = from the notch,
+    /// 3 = only when a new song starts (see `edge`).
+    pub edge_glow: i32,
+    /// How strong it is, in percent.
+    pub edge_strength: i32,
     pub animate_bars: bool,
     pub locked: bool,
     /// Collapsed notch shows: 0 = song name, 1 = visualizer.
@@ -88,7 +91,8 @@ impl Default for Config {
             expand_on_hover: true,
             hide_when_idle: false,
             accent_cover: false,
-            glow: true,
+            edge_glow: 0,
+            edge_strength: 60,
             animate_bars: true,
             locked: false,
             idle_view: 0,
@@ -152,7 +156,8 @@ impl Config {
                 ("expand_on_hover", _) => c.expand_on_hover = b,
                 ("hide_when_idle", _) => c.hide_when_idle = b,
                 ("accent_cover", _) => c.accent_cover = b,
-                ("glow", _) => c.glow = b,
+                ("edge_glow", Some(n)) => c.edge_glow = if (0..=3).contains(&n) { n } else { 0 },
+                ("edge_strength", Some(n)) => c.edge_strength = n.clamp(10, 100),
                 ("animate_bars", _) => c.animate_bars = b,
                 ("locked", _) => c.locked = b,
                 ("idle_view", Some(n)) => c.idle_view = n.clamp(0, 1),
@@ -248,9 +253,10 @@ impl Config {
         let b = |v: bool| if v { 1 } else { 0 };
         let apps: Vec<String> = self.apps.iter().map(|a| format!("{}{}", if a.on { '+' } else { '-' }, a.id)).collect();
         format!(
-            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nglow={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps_chosen={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
+            "anchor={}\nx_off={}\ny_off={}\nmonitor={}\nscale={}\nopacity={}\nexpand_on_hover={}\nhide_when_idle={}\naccent_cover={}\nedge_glow={}\nedge_strength={}\nanimate_bars={}\nlocked={}\nidle_view={}\ntimeline={}\nscroll_volume={}\nhide_fullscreen={}\ntuck={}\npeek_on_change={}\nhide_apps={}\nonly_my_apps={}\napps_chosen={}\napps={}\ncover_clicks={}\nmute_clicks={}\nvolume_hint={}\ntour_done={}\n",
             self.anchor, self.x_off, self.y_off, self.monitor, self.scale, self.opacity,
-            b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover), b(self.glow),
+            b(self.expand_on_hover), b(self.hide_when_idle), b(self.accent_cover),
+            self.edge_glow, self.edge_strength,
             b(self.animate_bars), b(self.locked), self.idle_view, self.timeline, b(self.scroll_volume),
             b(self.hide_fullscreen), b(self.tuck), b(self.peek_on_change), self.hide_apps.join("|"),
             b(self.only_my_apps), b(self.apps_chosen), apps.join("|"), self.cover_clicks, self.mute_clicks, self.volume_hint,
@@ -462,6 +468,19 @@ mod tests {
         assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
         back.parse("cover_clicks=99999999999\nmute_clicks=x\nvolume_hint=");
         assert_eq!((back.cover_clicks, back.mute_clicks, back.volume_hint), (0, 3, 3));
+    }
+
+    #[test]
+    fn edge_glow_is_off_until_chosen() {
+        let mut c = Config::default();
+        c.parse("glow=1"); // from before it existed
+        assert_eq!((c.edge_glow, c.edge_strength), (0, 60));
+        (c.edge_glow, c.edge_strength) = (3, 85);
+        let mut back = Config::default();
+        back.parse(&c.text());
+        assert_eq!((back.edge_glow, back.edge_strength), (3, 85));
+        back.parse("edge_glow=7\nedge_strength=900");
+        assert_eq!((back.edge_glow, back.edge_strength), (0, 100));
     }
 
     #[test]
