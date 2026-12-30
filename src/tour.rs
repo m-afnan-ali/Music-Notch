@@ -22,19 +22,21 @@ use windows::{
 };
 
 use crate::{
-    anim::{clamp01, ease, lerp, Spring},
+    anim::{clamp01, ease, lerp, reduced, Spring},
     config::{Config, HINT_CLICKS},
+    edge,
     gfx::*,
     media::Cmd,
     notch::{Hud, Notch, DEMO_SONGS},
     panel::{inset, mix, switch, text, Panel, CENTER, LEAD, TRAIL},
-    settings::Action,
+    settings::{toggle_value, Action},
+    tuck,
 };
 
 pub const CLASS: PCWSTR = w!("MusicNotchTour");
 pub const W: f32 = 640.0;
 pub const H: f32 = 540.0;
-pub const STEPS: usize = 8;
+pub const STEPS: usize = 10;
 const STAGE_R: D2D_RECT_F = D2D_RECT_F { left: 32.0, top: 28.0, right: W - 32.0, bottom: 260.0 };
 pub const PRACTICE_CLASS: PCWSTR = w!("MusicNotchPractice");
 /// Runs only while something on the stage has to end by itself.
@@ -46,7 +48,9 @@ const S_SOUND: usize = 3;
 const S_MOVE: usize = 4;
 const S_SWIPE: usize = 5;
 const S_STYLE: usize = 6;
-const S_FINISH: usize = 7;
+const S_GLOW: usize = 7;
+const S_ROOM: usize = 8;
+const S_FINISH: usize = 9;
 
 const BG: u32 = 0x12100e;
 const STAGE: u32 = 0x1e252c;
@@ -57,7 +61,7 @@ const ACCENT: u32 = 0xff5a36;
 
 /// Title, text, and the text once everything in the step was done.
 const COPY: [(&str, &str, &str); STEPS] = [
-    ("Welcome to Music Notch", "Learn it by using it. This takes about a minute.", ""),
+    ("Welcome to Music Notch", "Learn it by using it. This takes a minute or two.", ""),
     (
         "Open the player",
         "This is a working notch with a demo song. Try it out.",
@@ -84,6 +88,8 @@ const COPY: [(&str, &str, &str); STEPS] = [
         "Drag from the cover, or anywhere before the timeline appears.",
     ),
     ("Make it yours", "Click to compare. Your own notch changes to match.", ""),
+    ("Light up your screen", "A glow in the cover's colors that moves with the music. Pick one to see it.", ""),
+    ("Out of your way", "Over a maximized or split window it tucks into a strip. Rest the mouse on it to open it.", ""),
     ("You're all set", "Play something and it shows up in the notch. Settings live in this tray icon.", ""),
 ];
 
@@ -98,6 +104,8 @@ const DO: [[&str; TASKS]; STEPS] = [
     ["Drag the cover right for the next song", "Drag the cover left to go back", ""],
     [""; TASKS],
     [""; TASKS],
+    [""; TASKS],
+    [""; TASKS],
 ];
 
 /// Style choices: name and the two variations.
@@ -107,6 +115,12 @@ const STYLES: [(&str, [&str; 2]); 4] = [
     ("Timeline", ["Writing", "OG waveform"]),
     ("Accent", ["Orange", "From cover"]),
 ];
+
+/// The glow's styles, by `Config::edge_glow`.
+const GLOWS: [&str; 4] = ["Off", "All around", "From the notch", "New songs only"];
+/// Switches on the page about windows and apps: name and index in Settings.
+const ROOM: [(&str, usize); 3] =
+    [("Tuck over big windows", 2), ("Hide in games and full screen", 6), ("Glow around my music app", 10)];
 
 /// Dragging the real notch changes songs.
 fn swipes(cfg: &Config) -> bool {
@@ -132,6 +146,10 @@ pub enum TourAction {
     Style(usize, Action),
     /// Turn drag-to-skip on or off for the real notch.
     Swipe,
+    /// Any other change to the real settings.
+    Set(Action),
+    /// Open Settings where the music apps are chosen.
+    ChooseApps,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,6 +163,9 @@ pub enum Hit {
     /// Style row, variation.
     Style(usize, usize),
     Swipe,
+    Glow(usize),
+    Room(usize),
+    Apps,
 }
 
 struct Fonts {
@@ -222,6 +243,14 @@ pub struct Tour {
     checks: [[Spring; TASKS]; STEPS],
     styles: [Spring; 4],
     swipe: Spring,
+    glow: Spring,
+    room: [Spring; ROOM.len()],
+    /// The glow on the stage: its style, strength and made-up song.
+    glow_as: (i32, i32),
+    flow: edge::Flow,
+    song_secs: f32,
+    /// Whether the practice notch was told to tuck.
+    tucks: bool,
     /// (locked, expand on hover) from before drag-to-skip was turned on here.
     before_swipe: Option<(bool, bool)>,
     /// The pretend player window that rises when the cover is clicked.
@@ -252,6 +281,12 @@ impl Tour {
             checks: [[Spring::new(0.0, 260.0); TASKS]; STEPS],
             styles: [Spring::new(0.0, 260.0); 4],
             swipe: Spring::new(0.0, 260.0),
+            glow: Spring::new(0.0, 260.0),
+            room: [Spring::new(0.0, 260.0); ROOM.len()],
+            glow_as: (0, 60),
+            flow: edge::Flow::new(3),
+            song_secs: 0.0,
+            tucks: false,
             before_swipe: None,
             player: Spring::new(0.0, 150.0),
             player_until: None,
@@ -267,6 +302,12 @@ impl Tour {
         }
         let v = swipes(cfg) as u8 as f32;
         self.swipe.reset(v, v);
+        self.glow.reset(cfg.edge_glow as f32, cfg.edge_glow as f32);
+        self.glow_as = (cfg.edge_glow, cfg.edge_strength);
+        for (sp, (_, i)) in self.room.iter_mut().zip(ROOM) {
+            let v = toggle_value(cfg, false, i) as u8 as f32;
+            sp.reset(v, v);
+        }
     }
 
     /// Switches drag-to-skip for the real notch. Off puts back what was there.
@@ -338,6 +379,11 @@ impl Tour {
             c.reset(v, v);
         }
         self.snap_styles(cfg);
+        if step == S_GLOW {
+            self.glow_as.0 = edge::AROUND;
+            self.glow.reset(1.0, 1.0);
+            (0..70).for_each(|i| self.flow.step(edge::made_up(i as f32 / 30.0), 1.0 / 30.0));
+        }
         let mut p = Practice::new(HWND::default());
         p.notch.stage = self.stage_screen();
         p.notch.reposition(&p.cfg);
@@ -440,6 +486,28 @@ impl Tour {
         }
         p.notch.retint(&p.cfg);
         p.refresh(gfx);
+        self.tucks = false;
+        p.notch.untuck(&p.cfg);
+        self.tuck_practice(real);
+    }
+
+    /// On the page about windows, the practice notch tucks like the real one.
+    fn tuck_practice(&mut self, real: &Config) {
+        let want = self.step == S_ROOM && real.tuck;
+        let Some(p) = self.practice.as_mut().filter(|_| want != self.tucks) else { return };
+        self.tucks = want;
+        if want {
+            p.notch.start_tuck(true, &p.cfg);
+        } else {
+            p.notch.untuck(&p.cfg);
+        }
+    }
+
+    /// Reads the pointer for the practice notch while it is a strip.
+    pub fn practice_tuck(&mut self) {
+        if let Some(p) = self.practice.as_mut() {
+            p.notch.tuck_timer(tuck::pointer(), &p.cfg);
+        }
     }
 
     /// Shows a style choice on the practice notch right after it was made.
@@ -537,7 +605,7 @@ impl Tour {
 
     pub fn practice_leave(&mut self) {
         if let Some(p) = self.practice.as_mut() {
-            p.notch.mouse_leave(&p.cfg, None);
+            p.notch.mouse_leave(&p.cfg, tuck::position());
         }
     }
 
@@ -620,15 +688,19 @@ impl Tour {
     }
 
     fn animating(&self) -> bool {
-        [&self.pos, &self.sw, &self.player, &self.swipe]
-            .into_iter()
-            .chain(self.checks.iter().flatten())
-            .chain(&self.styles)
-            .any(|s| !s.settled())
+        let glowing = self.step == S_GLOW && self.glow_as.0 != edge::OFF && !reduced();
+        glowing
+            || [&self.pos, &self.sw, &self.player, &self.swipe, &self.glow]
+                .into_iter()
+                .chain(self.checks.iter().flatten())
+                .chain(&self.styles)
+                .chain(&self.room)
+                .any(|s| !s.settled())
     }
 
     pub fn paint(&mut self, gfx: &Gfx, cfg: &Config) {
         self.set_stage(gfx, cfg);
+        self.tuck_practice(cfg);
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
@@ -637,6 +709,20 @@ impl Tour {
         self.player.step(dt);
         self.swipe.target = swipes(cfg) as u8 as f32;
         self.swipe.step(dt);
+        self.glow.target = cfg.edge_glow as f32;
+        self.glow.step(dt);
+        if self.glow_as != (cfg.edge_glow, cfg.edge_strength) {
+            self.glow_as = (cfg.edge_glow, cfg.edge_strength);
+            self.song_secs = 0.0;
+        }
+        if self.step == S_GLOW {
+            self.song_secs += dt;
+            self.flow.step(edge::made_up(self.song_secs), dt);
+        }
+        for (sp, (_, i)) in self.room.iter_mut().zip(ROOM) {
+            sp.target = toggle_value(cfg, self.startup, i) as u8 as f32;
+            sp.step(dt);
+        }
         for (i, sp) in self.styles.iter_mut().enumerate() {
             sp.target = style_of(cfg, i) as f32;
             sp.step(dt);
@@ -755,8 +841,14 @@ impl Tour {
             if i == S_STYLE {
                 self.draw_styles(rt, gfx, b, dx, a);
             }
+            if i == S_GLOW {
+                self.draw_glows(rt, gfx, b, dx, a);
+            }
+            if i == S_ROOM {
+                self.draw_room(rt, gfx, b, dx, a);
+            }
             if i == S_FINISH {
-                let s = "Over maximized or split windows it becomes a strip. Point at it to get it back.";
+                let s = "Everything you saw here can be changed there, and more.";
                 text(rt, gfx, b, &f_body, s, rect(40.0 + dx, 340.0, W - 80.0, 26.0), SUB, a, CENTER);
                 self.draw_startup(rt, gfx, b, dx, a);
             }
@@ -823,6 +915,51 @@ impl Tour {
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
                     );
+                }
+            }
+            S_GLOW => {
+                // The real light, on a small screen.
+                let (w, h) = ((stage.right - stage.left) as i32, (stage.bottom - stage.top) as i32);
+                let round = 5.6; // seconds between two songs
+                let song = (self.glow_as.0 == edge::SONGS).then_some(self.song_secs % round);
+                let colors = self.practice.as_ref().map(|p| p.notch.cover_colors().0);
+                if self.glow_as.0 != edge::OFF {
+                    let s = edge::Scene {
+                        style: self.glow_as.0,
+                        strength: self.glow_as.1,
+                        monitor: RECT { left: 0, top: 0, right: w, bottom: h },
+                        k: 0.5,
+                        bar: RECT { left: w / 2 - 100, top: 0, right: w / 2 + 100, bottom: 30 },
+                        playing: true,
+                        showcase: false,
+                        small: false,
+                        away: false,
+                        song: 0,
+                        cover_due: false,
+                        colors: colors.unwrap_or([DEFAULT_ACCENT; 3]),
+                    };
+                    if let Some(glow) = bitmap_of(rt, &edge::picture(&s, song, &self.flow), w as u32, h as u32) {
+                        draw_bitmap_rounded(rt, &glow, stage, 8.0, a);
+                    }
+                }
+            }
+            S_ROOM => {
+                // A window that fills the screen, with its tabs where the notch is.
+                let r = D2D_RECT_F { left: stage.left + dx, right: stage.right + dx, ..stage };
+                b.SetColor(&hex(0x2a3138, a));
+                rt.FillRoundedRectangle(&rr(rect(r.left, r.top, r.right - r.left, 50.0), 8.0), b);
+                b.SetColor(&hex(STAGE, a));
+                rt.FillRectangle(&rect(r.left, r.top + 34.0, r.right - r.left, 16.0), b);
+
+                for (i, w) in [118.0, 96.0, 96.0, 96.0].into_iter().enumerate() {
+                    let x = r.left + 10.0 + if i == 0 { 0.0 } else { 24.0 + i as f32 * 102.0 };
+                    b.SetColor(&hex(if i == 0 { 0x46525c } else { 0x323b43 }, a));
+                    rt.FillRoundedRectangle(&rr(rect(x, r.top + 8.0, w, 26.0), 5.0), b);
+                }
+                b.SetColor(&hex(0x323b43, a));
+                for (i, w) in [250.0, 380.0, 340.0, 200.0].into_iter().enumerate() {
+                    let y = r.top + 66.0 + i as f32 * 28.0;
+                    rt.FillRoundedRectangle(&rr(rect(r.left + 40.0, y, w, 12.0), 4.0), b);
                 }
             }
             S_FINISH => {
@@ -967,6 +1104,54 @@ impl Tour {
         }
     }
 
+    /// The glow's styles in one row, and what following the music takes.
+    unsafe fn draw_glows(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
+        let Some((f_opt, f_note)) = self.fonts.as_ref().map(|f| (f.task.clone(), f.body.clone())) else { return };
+        let r = rect(32.0 + dx, 360.0, W - 64.0, 44.0);
+        b.SetColor(&hex(0x1c1916, a));
+        rt.FillRoundedRectangle(&rr(r, 8.0), b);
+        let w = (r.right - r.left - 8.0) / GLOWS.len() as f32;
+        b.SetColor(&hex(0x433c34, a));
+        rt.FillRoundedRectangle(&rr(rect(r.left + 4.0 + self.glow.value * w, r.top + 4.0, w, 36.0), 6.0), b);
+        for (i, name) in GLOWS.into_iter().enumerate() {
+            let o = rect(r.left + 4.0 + i as f32 * w, r.top, w, 44.0);
+            let on = self.glow_as.0 == i as i32 || self.ui.hover == Some(Hit::Glow(i));
+            text(rt, gfx, b, &f_opt, name, o, if on { TEXT } else { SUB }, a, CENTER);
+            if a > 0.5 {
+                self.ui.hits.push((Hit::Glow(i), o));
+            }
+        }
+        let note = "To follow the music it listens to what your PC plays. No sound is saved or sent.";
+        text(rt, gfx, b, &f_note, note, rect(40.0 + dx, 414.0, W - 80.0, 26.0), SUB, a, CENTER);
+    }
+
+    /// Switches for windows and apps, and the way to the app list.
+    unsafe fn draw_room(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
+        let Some((f_label, f_icon)) = self.fonts.as_ref().map(|f| (f.task.clone(), f.tray.clone())) else { return };
+        let (cw, ch, gap) = ((W - 64.0 - 12.0) / 2.0, 42.0, 8.0);
+        for i in 0..=ROOM.len() {
+            let r = rect(32.0 + dx + (i % 2) as f32 * (cw + 12.0), 354.0 + (i / 2) as f32 * (ch + gap), cw, ch);
+            let hit = if i < ROOM.len() { Hit::Room(i) } else { Hit::Apps };
+            b.SetColor(&hex(if self.ui.hover == Some(hit) { 0x26221e } else { 0x1c1916 }, a));
+            rt.FillRoundedRectangle(&rr(r, 8.0), b);
+            let label = ROOM.get(i).map_or("Choose my music apps", |r| r.0);
+            text(rt, gfx, b, &f_label, label, rect(r.left + 14.0, r.top, cw - 76.0, ch), TEXT, a, LEAD);
+            match self.room.get(i) {
+                Some(on) => {
+                    let sw = rect(r.right - 54.0, r.top + 11.0, 40.0, 20.0);
+                    switch(rt, b, sw, on.value, a, 0x26221e, ACCENT, 6.0);
+                }
+                None => {
+                    let at = rect(r.right - 34.0, r.top, 20.0, ch);
+                    text(rt, gfx, b, &f_icon, "\u{E76C}", at, SUB, a, CENTER);
+                }
+            }
+            if a > 0.5 {
+                self.ui.hits.push((hit, r));
+            }
+        }
+    }
+
     unsafe fn draw_startup(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
         let Some(f_body) = self.fonts.as_ref().map(|f| f.button.clone()) else { return };
         let x0 = (W - (290.0 + 12.0 + 190.0)) / 2.0 + dx;
@@ -1081,6 +1266,15 @@ impl Tour {
                 TourAction::Style(row, act)
             }
             Hit::Swipe => TourAction::Swipe,
+            Hit::Glow(i) => {
+                self.last = Instant::now();
+                TourAction::Set(Action::Edge(i as i32))
+            }
+            Hit::Room(i) => {
+                self.last = Instant::now();
+                TourAction::Set(Action::Toggle(ROOM[i].1))
+            }
+            Hit::Apps => TourAction::ChooseApps,
             Hit::Skip => TourAction::Done,
             Hit::Settings => TourAction::OpenSettings,
             Hit::Startup => {
@@ -1113,4 +1307,34 @@ fn copy_style(from: &Config, to: &mut Config) {
     to.timeline = from.timeline;
     to.accent_cover = from.accent_cover;
     to.locked = from.locked;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_page_has_its_parts() {
+        for (i, (title, body, done)) in COPY.iter().enumerate() {
+            assert!(!title.is_empty() && !body.is_empty());
+            // Pages with something to do say something new once it is done.
+            assert_eq!(DO[i][0].is_empty(), done.is_empty(), "{title}");
+        }
+        assert_eq!(S_FINISH, STEPS - 1);
+    }
+
+    #[test]
+    fn its_switches_are_the_ones_they_say() {
+        let mut c = Config::default();
+        (c.tuck, c.hide_fullscreen, c.app_glow) = (false, false, false);
+        for (n, (name, i)) in ROOM.into_iter().enumerate() {
+            let mut on = c.clone();
+            match n {
+                0 => on.tuck = true,
+                1 => on.hide_fullscreen = true,
+                _ => on.app_glow = true,
+            }
+            assert!(!toggle_value(&c, false, i) && toggle_value(&on, false, i), "{name}");
+        }
+    }
 }

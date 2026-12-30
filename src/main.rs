@@ -348,6 +348,21 @@ fn apply_tour(a: &mut App, act: TourAction) {
             open_settings(a);
             true
         }
+        TourAction::ChooseApps => {
+            open_settings(a);
+            if let Some(s) = a.settings.as_mut() {
+                s.show_page(settings::APPS_PAGE);
+                s.ui.invalidate();
+            }
+            false // the tour waits behind it
+        }
+        TourAction::Set(act) => {
+            apply(a, act);
+            if let Some(t) = &a.tour {
+                t.ui.invalidate();
+            }
+            false
+        }
         TourAction::ToggleStartup => {
             autostart::set(!autostart::enabled());
             let on = autostart::enabled();
@@ -1255,6 +1270,9 @@ unsafe extern "system" fn practice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_TIMER if wp.0 == notch::T_ANIM => {
             with_app(|a| a.tour.as_mut().map(|t| t.practice_tick(&a.gfx, false)));
+        }
+        WM_TIMER if wp.0 == notch::T_TUCK => {
+            with_app(|a| a.tour.as_mut().map(|t| t.practice_tuck()));
         }
         WM_TIMER => {
             let _ = KillTimer(Some(hwnd), wp.0);

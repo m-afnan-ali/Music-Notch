@@ -372,6 +372,14 @@ pub fn rt_props(software: bool) -> D2D1_RENDER_TARGET_PROPERTIES {
 }
 
 pub fn bitmap_from_pixels(rt: &ID2D1RenderTarget, px: &[u8], n: u32) -> Option<ID2D1Bitmap> {
+    bitmap_of(rt, px, n, n)
+}
+
+/// Premultiplied BGRA pixels as a bitmap.
+pub fn bitmap_of(rt: &ID2D1RenderTarget, px: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap> {
+    if px.len() < w as usize * h as usize * 4 {
+        return None;
+    }
     unsafe {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -381,7 +389,7 @@ pub fn bitmap_from_pixels(rt: &ID2D1RenderTarget, px: &[u8], n: u32) -> Option<I
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        rt.CreateBitmap(D2D_SIZE_U { width: n, height: n }, Some(px.as_ptr() as *const _), n * 4, &props).ok()
+        rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props).ok()
     }
 }
 

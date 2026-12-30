@@ -365,9 +365,7 @@ impl Edge {
             (Look::Music(&self.flow), 1.0)
         } else {
             let heard = if let Some(at) = self.sample.filter(|_| !s.playing) {
-                // A made-up song.
-                let t = secs(now, at);
-                std::array::from_fn(|b| (-((t + b as f32 * 0.37) % (0.5 + 0.17 * b as f32)) * 5.0).exp())
+                made_up(secs(now, at))
             } else {
                 // Without ears, every part follows how loud it is.
                 let ears = self.ears.get_or_insert_with(Ears::open);
@@ -431,6 +429,11 @@ impl Drop for Edge {
             c.set(3);
         }
     }
+}
+
+/// A song that isn't playing, for showing the glow without music.
+pub fn made_up(t: f32) -> [f32; BANDS] {
+    std::array::from_fn(|b| (-((t + b as f32 * 0.37) % (0.5 + 0.17 * b as f32)) * 5.0).exp())
 }
 
 fn secs(now: Instant, at: Instant) -> f32 {
@@ -888,8 +891,7 @@ impl Drop for Strip {
 }
 
 /// The whole glow as one premultiplied BGRA picture: `t` seconds into a new
-/// song's light, or the music at this moment. For checking it without a screen.
-#[cfg(feature = "dev")]
+/// song's light, or the music at this moment. For the tour's small screen.
 pub fn picture(s: &Scene, t: Option<f32>, flow: &Flow) -> Vec<u8> {
     let (w, h) = (s.monitor.right - s.monitor.left, s.monitor.bottom - s.monitor.top);
     let mut f = Field::new(s, reach(s));

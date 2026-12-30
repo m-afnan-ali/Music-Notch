@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Glow around my music app**: when an app you chose on the Apps page fills the screen, the glow comes on, even if it is off otherwise. Browsers don't count. Turn it off in Settings → Screen glow.
+- The welcome tour shows the screen glow and the tucked notch, and leads to choosing your music apps.
 
 ### Fixed
 - A tucked notch no longer opens and closes over and over while the mouse rests on it, or while its menu is open.

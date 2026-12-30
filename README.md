@@ -12,7 +12,7 @@ A now-playing notch for Windows.
 
 Shows what's playing at the top of your screen and lets you control it from there. Works with Spotify, Apple Music, YouTube in your browser, and anything else that shows up in the Windows media controls.
 
-If you want, it can also light up the edges of your screen in the cover's colors, in time with the music. That's off until you turn it on.
+If you want, it can also light up the edges of your screen in the cover's colors, moving with the bass and the voices. For that it listens to what your PC plays. The sound is never saved or sent.
 
 It's a small native app written in Rust. It never goes online, and it hides itself when you're in a game or fullscreen.
 

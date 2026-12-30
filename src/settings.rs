@@ -135,6 +135,9 @@ const PAGES: [(&str, &str); 7] = [
     ("About", "\u{E946}"),
 ];
 
+/// The page with the app list, in `PAGES`.
+pub const APPS_PAGE: usize = 1;
+
 const SHORTCUTS: [(&str, &str); 5] = [
     ("Open the player", "Click the album art"),
     ("Mute or unmute", "Click the equalizer, or middle-click"),
@@ -240,8 +243,7 @@ impl SettingsWin {
         Self::blank(Panel::new(HWND::default(), 2.0), cfg)
     }
 
-    #[cfg(feature = "dev")]
-    /// Shows a page right away (screenshot mode).
+    /// Shows a page right away.
     pub fn show_page(&mut self, page: usize) {
         self.page = page.min(PAGES.len() - 1);
         self.nav.reset(self.page as f32, self.page as f32);
