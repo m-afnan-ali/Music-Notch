@@ -12,8 +12,8 @@ use windows::{
     core::Interface,
     Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
     Win32::Media::Audio::{
-        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
-        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
     },
     Win32::System::Com::{CoCreateInstance, CLSCTX_ALL},
     Win32::System::Threading::GetCurrentProcessId,
@@ -21,7 +21,8 @@ use windows::{
 
 pub struct Volume {
     enumerator: Option<IMMDeviceEnumerator>,
-    /// Sessions found for the last app, reused for a burst of scroll steps.
+    /// Sessions found for the last app, reused for a burst of scroll steps. The
+    /// one that tells the app's volume comes first (see `rank`).
     cache: Option<(String, Instant, Vec<ISimpleAudioVolume>)>,
 }
 
@@ -137,14 +138,20 @@ impl Volume {
             }
             let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
             let exe = process_stem(pid).unwrap_or_default();
+            let state = unsafe { ctl.GetState() };
+            let sounding = state == Ok(AudioSessionStateActive);
             if matches(&names, &exe) {
-                matched.push(vol);
-            } else if unsafe { ctl.GetState() }.is_ok_and(|s| s == AudioSessionStateActive) {
+                if state != Ok(AudioSessionStateExpired) {
+                    let level = unsafe { vol.GetMasterVolume() }.unwrap_or(1.0);
+                    matched.push((sounding, level, vol));
+                }
+            } else if sounding {
                 active.push((pid, vol));
             }
         }
         if !matched.is_empty() {
-            return Some(matched);
+            matched.sort_by(|a, b| rank((a.0, a.1), (b.0, b.1)));
+            return Some(matched.into_iter().map(|(_, _, v)| v).collect());
         }
         // Couldn't name it, but exactly one app is making sound: that's the one.
         let first_pid = active.first().map(|(p, _)| *p);
@@ -152,5 +159,54 @@ impl Volume {
             return Some(active.into_iter().map(|(_, v)| v).collect());
         }
         None
+    }
+}
+
+/// Orders an app's sessions by how well they tell its volume, best first.
+///
+/// Apps can have several, and after a restart the unused ones are at 100%
+/// while the one you hear is where you left it. So: the one making sound, and
+/// between equals the quietest, because then a scroll can never jump up.
+fn rank(a: (bool, f32), b: (bool, f32)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then(a.1.total_cmp(&b.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unused_session_never_sets_the_volume() {
+        let best = |mut all: Vec<(bool, f32)>| {
+            all.sort_by(|a, b| rank(*a, *b));
+            all[0]
+        };
+        // Playing at 40%, next to an unused one at 100%, in any order.
+        assert_eq!(best(vec![(false, 1.0), (true, 0.4)]), (true, 0.4));
+        assert_eq!(best(vec![(true, 0.4), (false, 1.0)]), (true, 0.4));
+        // Paused: nothing makes sound, the one that was set still counts.
+        assert_eq!(best(vec![(false, 1.0), (false, 0.4)]), (false, 0.4));
+        // An unused quieter one doesn't pull a playing one down.
+        assert_eq!(best(vec![(false, 0.1), (true, 0.8)]), (true, 0.8));
+    }
+
+    /// Run by hand: the sessions on this PC. Changes nothing.
+    #[test]
+    #[ignore]
+    fn lists_sessions() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = e.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).unwrap();
+            let list = mgr.GetSessionEnumerator().unwrap();
+            for i in 0..list.GetCount().unwrap() {
+                let ctl = list.GetSession(i).unwrap();
+                let pid = ctl.cast::<IAudioSessionControl2>().unwrap().GetProcessId().unwrap_or(0);
+                let vol = ctl.cast::<ISimpleAudioVolume>().unwrap().GetMasterVolume().unwrap();
+                println!("{i} {:?} pid {pid} {:?} {:.0}%", process_stem(pid), ctl.GetState().unwrap(), vol * 100.0);
+            }
+        }
     }
 }

@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - A tucked notch no longer opens and closes over and over while the mouse rests on it, or while its menu is open.
+- The first scroll after a restart no longer jumps an app's volume to 100%.
 
 ## [2.3.0] - 2026-12-29
 
