@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-30
+
 ### Changed
 - **Screen glow** follows the music instead of only its loudness. Six parts of the sound, from bass to highs, push the light out at their own places, which drift around the screen. To tell them apart, the app reads the sound your PC plays while the glow is on. No sound is saved or sent.
 - It carries on smoothly from one song to the next.
