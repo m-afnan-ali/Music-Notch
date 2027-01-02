@@ -18,10 +18,9 @@ use std::{
 };
 
 use windows::{
-    core::PWSTR,
     Win32::Media::Audio::Endpoints::IAudioMeterInformation,
     Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
     },
     Win32::System::Com::{
@@ -29,7 +28,10 @@ use windows::{
     },
 };
 
-use crate::anim::{clamp01, lerp};
+use crate::{
+    anim::{clamp01, lerp},
+    apps::take_text,
+};
 
 /// Follows how strong one part of the music is, compared to its own loudest
 /// moments lately. It rises with a hit and sinks softly: it breathes with the song, and a soft
@@ -177,18 +179,20 @@ impl Drop for Ears {
     }
 }
 
-unsafe fn device_id(e: &IMMDeviceEnumerator) -> windows::core::Result<String> {
-    let id: PWSTR = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?;
-    let s = id.to_string().unwrap_or_default();
-    CoTaskMemFree(Some(id.0 as *const _));
-    Ok(s)
+/// What plays the sound now, and its id.
+fn output(e: &IMMDeviceEnumerator) -> windows::core::Result<(IMMDevice, String)> {
+    unsafe {
+        let device = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let id = take_text(device.GetId()?).unwrap_or_default();
+        Ok((device, id))
+    }
 }
 
 /// Reads the default output until told to stop, or until that output changes.
 unsafe fn listen(heard: &Heard) -> windows::core::Result<()> {
     let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let id = device_id(&e)?;
-    let client: IAudioClient = e.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)?;
+    let (device, id) = output(&e)?;
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let format = client.GetMixFormat()?;
     let f: WAVEFORMATEX = format.read_unaligned();
     // Windows mixes in 32-bit floats. "Extensible" formats say so further on.
@@ -203,7 +207,7 @@ unsafe fn listen(heard: &Heard) -> windows::core::Result<()> {
     ready?;
     if !fits || rate == 0 {
         // Nothing we can read. Wait for another device rather than ask again and again.
-        while !heard.stop.load(Ordering::Acquire) && device_id(&e)? == id {
+        while !heard.stop.load(Ordering::Acquire) && output(&e)?.1 == id {
             std::thread::sleep(Duration::from_millis(500));
         }
         return Ok(());
@@ -234,7 +238,7 @@ unsafe fn listen(heard: &Heard) -> windows::core::Result<()> {
         }
         if checked.elapsed().as_secs() >= 2 {
             checked = Instant::now();
-            if device_id(&e)? != id {
+            if output(&e)?.1 != id {
                 break; // headphones plugged in, for example
             }
         }
@@ -269,18 +273,10 @@ impl Meter {
                 self.enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
             }
             let Some(e) = &self.enumerator else { return };
-            let Ok(dev) = e.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            let Ok((dev, id)) = output(e) else {
                 self.meter = None;
                 return;
             };
-            let id = dev
-                .GetId()
-                .map(|p: PWSTR| {
-                    let s = p.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(p.0 as *const _));
-                    s
-                })
-                .unwrap_or_default();
             if id != self.device || self.meter.is_none() {
                 self.meter = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
                 self.device = id;

@@ -14,6 +14,8 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 
+use crate::apps::is_desktop;
+
 /// Window that gets `msg` posted whenever the foreground window changes.
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static MSG: AtomicIsize = AtomicIsize::new(0);
@@ -62,43 +64,32 @@ pub fn active_on(monitor: &RECT) -> bool {
             }
         }
         // Borderless fullscreen: the active window covers our whole monitor.
+        // Maximized apps and the desktop don't count.
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || IsZoomed(fg).as_bool() || is_shell(fg) {
-            return false; // maximized apps and the desktop don't count
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return false;
-        }
-        r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom
+        !fg.is_invalid() && !IsZoomed(fg).as_bool() && !is_desktop(fg) && covers(fg, monitor)
     }
 }
 
 /// Whether a window is maximized or covers all of its screen.
 pub fn fills(hwnd: HWND, monitor: &RECT) -> bool {
-    let mut r = RECT::default();
-    unsafe {
-        IsZoomed(hwnd).as_bool()
-            || (GetWindowRect(hwnd, &mut r).is_ok()
-                && r.left <= monitor.left
-                && r.top <= monitor.top
-                && r.right >= monitor.right
-                && r.bottom >= monitor.bottom)
-    }
+    unsafe { IsZoomed(hwnd) }.as_bool() || covers(hwnd, monitor)
 }
 
-fn is_shell(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-    matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+fn covers(hwnd: HWND, m: &RECT) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
+        && r.left <= m.left
+        && r.top <= m.top
+        && r.right >= m.right
+        && r.bottom >= m.bottom
 }
 
 /// Exe paths (lower-case) of the games Windows has recognized on this PC -
 /// the same list the Xbox Game Bar uses. Lets the notch step aside for games
 /// even when they run in a window.
 pub fn known_games() -> std::collections::HashSet<String> {
-    use windows::core::{w, PWSTR};
+    use crate::config::autostart::read_text;
+    use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::System::Registry::*;
     let mut out = std::collections::HashSet::new();
     unsafe {
@@ -114,24 +105,8 @@ pub fn known_games() -> std::collections::HashSet<String> {
             if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
                 break;
             }
-            let mut path = [0u16; 520];
-            let mut size = (path.len() * 2) as u32;
-            let ok = RegGetValueW(
-                key,
-                windows::core::PCWSTR(name.as_ptr()),
-                w!("MatchedExeFullPath"),
-                RRF_RT_REG_SZ,
-                None,
-                Some(path.as_mut_ptr() as *mut _),
-                Some(&mut size),
-            )
-            .is_ok();
-            if ok {
-                let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-                let p = String::from_utf16_lossy(&path[..end]).to_lowercase();
-                if !p.is_empty() {
-                    out.insert(p);
-                }
+            if let Some(p) = read_text(key, PCWSTR(name.as_ptr()), w!("MatchedExeFullPath")).filter(|p| !p.is_empty()) {
+                out.insert(p.to_lowercase());
             }
         }
         let _ = RegCloseKey(key);

@@ -13,6 +13,7 @@ use std::{
 };
 
 use windows::{
+    core::{Result, RuntimeType, HSTRING},
     Foundation::TypedEventHandler,
     Media::Control::*,
     Media::MediaPlaybackAutoRepeatMode,
@@ -196,17 +197,8 @@ fn worker(
         }
     };
     // Re-pick the session when Windows' current one changes or players come and go.
-    macro_rules! resub {
-        () => {{
-            let tx = tx.clone();
-            TypedEventHandler::new(move |_, _| {
-                let _ = tx.send(Msg::Resubscribe);
-                Ok(())
-            })
-        }};
-    }
-    let _ = mgr.CurrentSessionChanged(&resub!());
-    let _ = mgr.SessionsChanged(&resub!());
+    let _ = mgr.CurrentSessionChanged(&tell(&tx, || Msg::Resubscribe));
+    let _ = mgr.SessionsChanged(&tell(&tx, || Msg::Resubscribe));
 
     let mut sub: Option<Sub> = None;
     let mut st = Rules { cover: CoverRules::new(Instant::now()), clock: Clock::default() };
@@ -258,6 +250,15 @@ fn worker(
     }
 }
 
+/// Passes an event of Windows on to the worker.
+fn tell<A: RuntimeType, B: RuntimeType>(tx: &mpsc::Sender<Msg>, what: fn() -> Msg) -> TypedEventHandler<A, B> {
+    let tx = tx.clone();
+    TypedEventHandler::new(move |_, _| {
+        let _ = tx.send(what());
+        Ok(())
+    })
+}
+
 fn run_cmd(sub: &Option<Sub>, c: Cmd) {
     let Some(sub) = sub else { return };
     let s = &sub.s;
@@ -291,7 +292,7 @@ fn seek(sub: &Option<Sub>, secs: f64) {
 }
 
 fn app_id(s: &Session) -> String {
-    clean_app_id(&s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default())
+    clean_app_id(&s.SourceAppUserModelId().unwrap_or_default().to_string())
 }
 
 /// An app id as we keep it. `|` separates ids in the settings file; no real
@@ -301,9 +302,11 @@ pub fn clean_app_id(id: &str) -> String {
 }
 
 fn is_playing(s: &Session) -> bool {
-    s.GetPlaybackInfo()
-        .and_then(|i| i.PlaybackStatus())
-        .is_ok_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+    s.GetPlaybackInfo().is_ok_and(|i| plays(&i))
+}
+
+fn plays(info: &GlobalSystemMediaTransportControlsSessionPlaybackInfo) -> bool {
+    info.PlaybackStatus() == Ok(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
 }
 
 /// The session to show: the player the user picked if it's still around,
@@ -332,19 +335,13 @@ fn resubscribe(mgr: &Manager, sub: &mut Option<Sub>, tx: &mpsc::Sender<Msg>, cho
         let _ = old.s.RemoveTimelinePropertiesChanged(old.tokens[2]);
     }
     let Some(s) = next else { return };
-    macro_rules! handler {
-        () => {{
-            let tx = tx.clone();
-            TypedEventHandler::new(move |_, _| {
-                let _ = tx.send(Msg::Refresh);
-                Ok(())
-            })
-        }};
-    }
-    let t0 = s.MediaPropertiesChanged(&handler!()).unwrap_or(0);
-    let t1 = s.PlaybackInfoChanged(&handler!()).unwrap_or(0);
-    let t2 = s.TimelinePropertiesChanged(&handler!()).unwrap_or(0);
-    *sub = Some(Sub { s, tokens: [t0, t1, t2] });
+    let tokens = [
+        s.MediaPropertiesChanged(&tell(tx, || Msg::Refresh)),
+        s.PlaybackInfoChanged(&tell(tx, || Msg::Refresh)),
+        s.TimelinePropertiesChanged(&tell(tx, || Msg::Refresh)),
+    ]
+    .map(|t| t.unwrap_or(0));
+    *sub = Some(Sub { s, tokens });
 }
 
 fn refresh(
@@ -399,15 +396,16 @@ fn read(s: &Session, st: &mut Rules) -> Option<Track> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
     // Everything here comes from whichever app or website is playing, so it is
     // untrusted: clean and cap it before it reaches layout and rendering.
-    let title = clean(&props.Title().ok()?.to_string(), MAX_TEXT);
+    let text = |s: Result<HSTRING>| clean(&s.unwrap_or_default().to_string(), MAX_TEXT);
+    let title = text(props.Title());
     if title.is_empty() {
         return None;
     }
-    let mut artist = clean(&props.Artist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
+    let mut artist = text(props.Artist());
     if artist.is_empty() {
-        artist = clean(&props.AlbumArtist().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
+        artist = text(props.AlbumArtist());
     }
-    let album = clean(&props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default(), MAX_TEXT);
+    let album = text(props.AlbumTitle());
     let app = app_id(s);
 
     let mut h = DefaultHasher::new();
@@ -419,12 +417,9 @@ fn read(s: &Session, st: &mut Rules) -> Option<Track> {
     }
 
     let info = s.GetPlaybackInfo().ok();
-    let playing = info
-        .as_ref()
-        .and_then(|i| i.PlaybackStatus().ok())
-        .is_some_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    let playing = info.as_ref().is_some_and(plays);
     let controls = info.as_ref().and_then(|i| i.Controls().ok());
-    let can = |f: fn(&GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| {
+    let can = |f: fn(&GlobalSystemMediaTransportControlsSessionPlaybackControls) -> Result<bool>| {
         controls.as_ref().and_then(|c| f(c).ok()).unwrap_or(false)
     };
     let shuffle = can(|c| c.IsShuffleEnabled())
@@ -480,8 +475,7 @@ fn read(s: &Session, st: &mut Rules) -> Option<Track> {
         can_seek: can_seek && dur > 0.0,
         shuffle,
         repeat,
-        players: Vec::new(),
-        apps: Vec::new(),
+        ..Default::default()
     })
 }
 

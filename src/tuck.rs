@@ -35,7 +35,7 @@ use windows::{
     },
 };
 
-use crate::config::Config;
+use crate::{apps, config::Config};
 
 /// Wait this long after a window event before looking, so a window drag causes
 /// at most ten checks a second.
@@ -166,20 +166,14 @@ fn invisible(hwnd: HWND) -> bool {
 
 /// Desktop, taskbars, Start, search, notifications and the tray overflow.
 fn is_shell(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-    matches!(
-        class.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
-            | "XamlExplorerHostIslandWindow"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "NotifyIconOverflowWindow"
-    )
+    apps::is_desktop(hwnd)
+        || matches!(
+            apps::class_name(hwnd).as_str(),
+            "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "NotifyIconOverflowWindow"
+        )
 }
 
 /// All top-level windows, topmost first.

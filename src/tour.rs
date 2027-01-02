@@ -4,9 +4,10 @@
 //! ticks off things to try as they are done. Nothing on the stage touches the
 //! user's music or volume. Fully destroyed when closed.
 
-#![allow(clippy::too_many_arguments)]
-
-use std::time::Instant;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use windows::{
     core::*,
@@ -28,8 +29,8 @@ use crate::{
     gfx::*,
     media::Cmd,
     notch::{Hud, Notch, DEMO_SONGS},
-    panel::{inset, mix, switch, text, Panel, CENTER, LEAD, TRAIL},
-    settings::{toggle_value, Action},
+    panel::*,
+    settings::{toggle_value, Action, Pick},
     tuck,
 };
 
@@ -52,12 +53,10 @@ const S_GLOW: usize = 7;
 const S_ROOM: usize = 8;
 const S_FINISH: usize = 9;
 
-const BG: u32 = 0x12100e;
 const STAGE: u32 = 0x1e252c;
-const LINE: u32 = 0x2c2823;
-const TEXT: u32 = 0xefe7da;
-const SUB: u32 = 0xa89c8b;
-const ACCENT: u32 = 0xff5a36;
+/// A card, and one the mouse is on.
+const CARD: u32 = 0x1c1916;
+const CARD_HOT: u32 = 0x26221e;
 
 /// Title, text, and the text once everything in the step was done.
 const COPY: [(&str, &str, &str); STEPS] = [
@@ -168,6 +167,8 @@ pub enum Hit {
     Apps,
 }
 
+type Pen<'a> = crate::gfx::Pen<'a, Fonts>;
+
 struct Fonts {
     title: IDWriteTextFormat,
     body: IDWriteTextFormat,
@@ -178,7 +179,6 @@ struct Fonts {
 }
 
 struct Pics {
-    key: usize,
     icon: Option<ID2D1Bitmap>,
     icon_small: Option<ID2D1Bitmap>,
 }
@@ -229,7 +229,7 @@ impl Practice {
 
 pub struct Tour {
     pub ui: Panel<Hit>,
-    fonts: Option<Fonts>,
+    fonts: Option<Rc<Fonts>>,
     pics: Option<Pics>,
     step: usize,
     pos: Spring,
@@ -263,16 +263,13 @@ pub struct Tour {
 impl Tour {
     fn blank(ui: Panel<Hit>) -> Self {
         let startup = crate::config::autostart::enabled();
-        let v = if startup { 1.0 } else { 0.0 };
-        let mut sw = Spring::new(v, 260.0);
-        sw.reset(v, v);
         Self {
             ui,
             fonts: None,
             pics: None,
             step: 0,
             pos: Spring::new(0.0, 210.0),
-            sw,
+            sw: Spring::new(startup as u8 as f32, 260.0),
             last: Instant::now(),
             startup,
             practice: None,
@@ -297,16 +294,13 @@ impl Tour {
     /// Starts the style switches where the settings are, without sliding there.
     fn snap_styles(&mut self, cfg: &Config) {
         for (i, sp) in self.styles.iter_mut().enumerate() {
-            let v = style_of(cfg, i) as f32;
-            sp.reset(v, v);
+            sp.place(style_of(cfg, i) as f32);
         }
-        let v = swipes(cfg) as u8 as f32;
-        self.swipe.reset(v, v);
-        self.glow.reset(cfg.edge_glow as f32, cfg.edge_glow as f32);
+        self.swipe.place(swipes(cfg) as u8 as f32);
+        self.glow.place(cfg.edge_glow as f32);
         self.glow_as = (cfg.edge_glow, cfg.edge_strength);
         for (sp, (_, i)) in self.room.iter_mut().zip(ROOM) {
-            let v = toggle_value(cfg, false, i) as u8 as f32;
-            sp.reset(v, v);
+            sp.place(toggle_value(cfg, false, i) as u8 as f32);
         }
     }
 
@@ -318,6 +312,11 @@ impl Tour {
             self.before_swipe = Some((cfg.locked, cfg.expand_on_hover));
             (cfg.locked, cfg.expand_on_hover) = (true, false);
         }
+        self.wake();
+    }
+
+    /// Something starts to move.
+    fn wake(&mut self) {
         self.last = Instant::now();
         self.ui.invalidate();
     }
@@ -335,7 +334,7 @@ impl Tour {
 
     pub fn open(cfg: &Config, hinst: HINSTANCE) -> Option<Self> {
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let ui = Panel::create(cfg, hinst, CLASS, w!("Welcome to Music Notch"), style, 0x13110f, W, H)?;
+        let ui = Panel::create(cfg, hinst, CLASS, w!("Welcome to Music Notch"), style, 0x13110f, (W, H))?;
         let mut t = Self::blank(ui);
         // Owned by the tour: always right above it, and closed with it.
         t.practice = unsafe {
@@ -371,17 +370,16 @@ impl Tour {
     /// Poses a step for a screenshot.
     pub fn show_step(&mut self, gfx: &Gfx, cfg: &Config, step: usize) {
         self.step = step.min(STEPS - 1);
-        self.pos.reset(self.step as f32, self.step as f32);
+        self.pos.place(self.step as f32);
         self.done = Default::default();
         self.done[self.step][0] = !DO[self.step][0].is_empty();
         for (d, c) in self.done.iter().flatten().zip(self.checks.iter_mut().flatten()) {
-            let v = *d as u8 as f32;
-            c.reset(v, v);
+            c.place(*d as u8 as f32);
         }
         self.snap_styles(cfg);
         if step == S_GLOW {
             self.glow_as.0 = edge::AROUND;
-            self.glow.reset(1.0, 1.0);
+            self.glow.place(1.0);
             (0..70).for_each(|i| self.flow.step(edge::made_up(i as f32 / 30.0), 1.0 / 30.0));
         }
         let mut p = Practice::new(HWND::default());
@@ -411,8 +409,7 @@ impl Tour {
     pub fn set_startup(&mut self, on: bool) {
         self.startup = on;
         if self.ui.hwnd.is_invalid() {
-            let v = if on { 1.0 } else { 0.0 };
-            self.sw.reset(v, v);
+            self.sw.place(on as u8 as f32);
         }
     }
 
@@ -521,15 +518,14 @@ impl Tour {
         match row {
             0 => {
                 p.notch.force_hover = Some(true);
-                self.hold_until = Some(Instant::now() + std::time::Duration::from_millis(2600));
+                self.hold_until = Some(Instant::now() + Duration::from_millis(2600));
             }
             1 => {}
             _ => p.notch.peek(&p.cfg),
         }
         p.refresh(gfx);
         self.arm_timer();
-        self.last = Instant::now();
-        self.ui.invalidate();
+        self.wake();
     }
 
     fn arm_timer(&self) {
@@ -554,8 +550,7 @@ impl Tour {
         if self.player_until.is_some_and(|t| now >= t) {
             self.player_until = None;
             self.player.target = 0.0;
-            self.last = now;
-            self.ui.invalidate();
+            self.wake();
         }
         self.arm_timer();
     }
@@ -565,8 +560,7 @@ impl Tour {
         if self.step == step && !self.done[step][task] {
             self.done[step][task] = true;
             self.checks[step][task].target = 1.0;
-            self.last = Instant::now();
-            self.ui.invalidate();
+            self.wake();
         }
     }
 
@@ -594,8 +588,11 @@ impl Tour {
         }
     }
 
-    pub fn practice_move(&mut self, gfx: &Gfx, x: i32, y: i32) {
+    pub fn practice_move(&mut self, gfx: &Gfx, x: i32, y: i32, let_go: bool) {
         let Some(p) = self.practice.as_mut() else { return };
+        if let_go {
+            p.notch.let_go(&p.cfg);
+        }
         if p.notch.drag_move(&mut p.cfg) {
             p.refresh(gfx);
         } else {
@@ -630,17 +627,14 @@ impl Tour {
         let (top, bottom, side) = p.notch.edges();
         let centered = p.cfg.anchor == 1 && p.cfg.x_off == 0;
         match click.cmd {
+            // The slim bar has no skip buttons: there it can only be a drag.
+            Some(Cmd::Next) if self.step == S_SWIPE => self.did(S_SWIPE, 0),
+            Some(Cmd::Prev) if self.step == S_SWIPE => self.did(S_SWIPE, 1),
             Some(Cmd::Toggle) => self.did(S_OPEN, 1),
             Some(Cmd::Next | Cmd::Prev) => self.did(S_OPEN, 2),
             Some(Cmd::Shuffle) => self.did(S_TIMELINE, 1),
             Some(Cmd::Repeat) => self.did(S_TIMELINE, 2),
             None => {}
-        }
-        // The slim bar has no skip buttons: these can only come from a drag.
-        match click.cmd {
-            Some(Cmd::Next) => self.did(S_SWIPE, 0),
-            Some(Cmd::Prev) => self.did(S_SWIPE, 1),
-            _ => {}
         }
         if click.seek.is_some() {
             self.did(S_TIMELINE, 0);
@@ -650,10 +644,9 @@ impl Tour {
         }
         if click.focus {
             self.player.target = 1.0;
-            self.player_until = Some(Instant::now() + std::time::Duration::from_millis(2400));
+            self.player_until = Some(Instant::now() + Duration::from_millis(2400));
             self.arm_timer();
-            self.last = Instant::now();
-            self.ui.invalidate();
+            self.wake();
             self.did(S_SOUND, 2);
         }
         if click.dragged {
@@ -687,15 +680,18 @@ impl Tour {
         self.did(S_SOUND, 0);
     }
 
-    fn animating(&self) -> bool {
+    fn animating(&mut self) -> bool {
         let glowing = self.step == S_GLOW && self.glow_as.0 != edge::OFF && !reduced();
-        glowing
-            || [&self.pos, &self.sw, &self.player, &self.swipe, &self.glow]
-                .into_iter()
-                .chain(self.checks.iter().flatten())
-                .chain(&self.styles)
-                .chain(&self.room)
-                .any(|s| !s.settled())
+        glowing || self.springs().any(|s| !s.settled())
+    }
+
+    /// Everything in the window that moves.
+    fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [&mut self.pos, &mut self.sw, &mut self.player, &mut self.swipe, &mut self.glow]
+            .into_iter()
+            .chain(self.checks.iter_mut().flatten())
+            .chain(&mut self.styles)
+            .chain(&mut self.room)
     }
 
     pub fn paint(&mut self, gfx: &Gfx, cfg: &Config) {
@@ -704,13 +700,9 @@ impl Tour {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
-        self.pos.step(dt);
-        self.sw.step(dt);
-        self.player.step(dt);
+        self.sw.target = self.startup as u8 as f32;
         self.swipe.target = swipes(cfg) as u8 as f32;
-        self.swipe.step(dt);
         self.glow.target = cfg.edge_glow as f32;
-        self.glow.step(dt);
         if self.glow_as != (cfg.edge_glow, cfg.edge_strength) {
             self.glow_as = (cfg.edge_glow, cfg.edge_strength);
             self.song_secs = 0.0;
@@ -721,20 +713,16 @@ impl Tour {
         }
         for (sp, (_, i)) in self.room.iter_mut().zip(ROOM) {
             sp.target = toggle_value(cfg, self.startup, i) as u8 as f32;
-            sp.step(dt);
         }
         for (i, sp) in self.styles.iter_mut().enumerate() {
             sp.target = style_of(cfg, i) as f32;
-            sp.step(dt);
         }
-        for c in self.checks.iter_mut().flatten() {
-            c.step(dt);
-        }
+        self.springs().for_each(|s| _ = s.step(dt));
         let Some((rt, b, fresh)) = self.ui.begin(gfx) else { return };
         if fresh {
             self.pics = None;
         }
-        unsafe { self.draw(&rt, &b, gfx) };
+        self.draw(&rt, &b, gfx);
         self.ui.end(&rt);
         if self.animating() {
             // Next frame on the display's next refresh: smooth, and only
@@ -747,9 +735,9 @@ impl Tour {
     #[cfg(feature = "dev")]
     pub fn save_png(&mut self, gfx: &Gfx, path: &str) -> Result<()> {
         self.pics = None;
-        let r = crate::panel::render_png(gfx, self.ui.k, W, H, path, |rt, b| unsafe {
+        let r = crate::panel::render_png(gfx, self.ui.k, W, H, path, |rt, b| {
             self.draw(rt, b, gfx);
-            rt.SetTransform(&identity());
+            unsafe { rt.SetTransform(&identity()) };
             if let (Some(p), true) = (&self.practice, self.step > 0) {
                 p.notch.blit(rt);
             }
@@ -779,46 +767,33 @@ impl Tour {
                     tray: gfx.icon_format(14.0)?,
                 })
             };
-            self.fonts = f().ok();
+            self.fonts = f().ok().map(Rc::new);
         }
     }
 
-    unsafe fn ensure_pics(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx) {
-        let key = rt.as_raw() as usize;
-        if self.pics.as_ref().is_some_and(|p| p.key == key) {
-            return;
-        }
-        self.pics = Some(Pics {
-            key,
-            icon: gfx.icon_bitmap(rt, (112.0 * self.ui.k).round() as i32),
-            icon_small: gfx.icon_bitmap(rt, (18.0 * self.ui.k).round() as i32),
-        });
-    }
-
-    unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, gfx: &Gfx) {
+    fn draw(&mut self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, gfx: &Gfx) {
         self.ensure_fonts(gfx);
-        self.ensure_pics(rt, gfx);
-        let Some(f) = &self.fonts else { return };
-        let (f_title, f_body, f_button, f_tray) = (f.title.clone(), f.body.clone(), f.button.clone(), f.tray.clone());
+        let Some(f) = self.fonts.clone() else { return };
+        let pen = Pen { rt, gfx, b, f: &f };
+        if self.pics.is_none() {
+            let icon = |size: f32| gfx.icon_bitmap(rt, (size * self.ui.k).round() as i32);
+            self.pics = Some(Pics { icon: icon(112.0), icon_small: icon(18.0) });
+        }
         self.ui.hits.clear();
-        rt.Clear(Some(&hex(BG, 1.0)));
 
-        let stage = STAGE_R;
         // the stage stays put; what's on it cross-fades and slides
-        b.SetColor(&hex(STAGE, 1.0));
-        rt.FillRoundedRectangle(&rr(stage, 8.0), b);
-        rt.PushAxisAlignedClip(&stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        unsafe { rt.Clear(Some(&hex(BG, 1.0))) };
+        pen.fill(STAGE_R, 8.0, hex(STAGE, 1.0));
+        unsafe { rt.PushAxisAlignedClip(&STAGE_R, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         for i in 0..STEPS {
             let d = i as f32 - self.pos.value;
             let a = clamp01(1.0 - d.abs() * 1.6);
-            if a <= 0.001 {
-                continue;
+            if a > 0.001 {
+                self.draw_stage(pen, i, d * 70.0, a);
             }
-            let dx = d * 70.0;
-            self.draw_stage(rt, gfx, b, &f_tray, i, stage, dx, a);
         }
-        self.draw_player(rt, gfx, b, stage);
-        rt.PopAxisAlignedClip();
+        self.draw_player(pen);
+        unsafe { rt.PopAxisAlignedClip() };
 
         // title and text
         for (i, &(title, todo, finished)) in COPY.iter().enumerate() {
@@ -830,368 +805,252 @@ impl Tour {
             let dx = d * 40.0;
             let hands_on = !DO[i][0].is_empty();
             let body = if hands_on && self.complete(i) { finished } else { todo };
-            text(rt, gfx, b, &f_title, title, rect(40.0 + dx, 280.0, W - 80.0, 34.0), TEXT, a, CENTER);
-            text(rt, gfx, b, &f_body, body, rect(40.0 + dx, 316.0, W - 80.0, 26.0), SUB, a, CENTER);
+            pen.label(&f.title, title, rect(40.0 + dx, 280.0, W - 80.0, 34.0), TEXT, a, CENTER);
+            pen.label(&f.body, body, rect(40.0 + dx, 316.0, W - 80.0, 26.0), SUB, a, CENTER);
             if hands_on {
-                self.draw_tasks(rt, gfx, b, i, dx, a);
+                self.draw_tasks(pen, i, dx, a);
             }
-            if i == S_SWIPE {
-                self.draw_swipe(rt, gfx, b, dx, a);
-            }
-            if i == S_STYLE {
-                self.draw_styles(rt, gfx, b, dx, a);
-            }
-            if i == S_GLOW {
-                self.draw_glows(rt, gfx, b, dx, a);
-            }
-            if i == S_ROOM {
-                self.draw_room(rt, gfx, b, dx, a);
-            }
-            if i == S_FINISH {
-                let s = "Everything you saw here can be changed there, and more.";
-                text(rt, gfx, b, &f_body, s, rect(40.0 + dx, 340.0, W - 80.0, 26.0), SUB, a, CENTER);
-                self.draw_startup(rt, gfx, b, dx, a);
+            match i {
+                S_SWIPE => self.draw_swipe(pen, dx, a),
+                S_STYLE => self.draw_styles(pen, dx, a),
+                S_GLOW => self.draw_glows(pen, dx, a),
+                S_ROOM => self.draw_room(pen, dx, a),
+                S_FINISH => self.draw_startup(pen, dx, a),
+                _ => {}
             }
         }
 
         // footer: progress dots, back, next
-        let fy = H - 64.0;
-        b.SetColor(&hex(LINE, 1.0));
-        rt.FillRectangle(&rect(0.0, fy - 16.0, W, 1.0), b);
-        let cy = fy + 18.0;
-        let total = (STEPS - 1) as f32 * 14.0 + 22.0;
-        let mut x = (W - total) / 2.0;
+        pen.block(rect(0.0, H - 80.0, W, 1.0), hex(LINE, 1.0));
+        let cy = H - 46.0;
+        let mut x = (W - (STEPS - 1) as f32 * 14.0 - 22.0) / 2.0;
         for i in 0..STEPS {
             let on = clamp01(1.0 - (i as f32 - self.pos.value).abs());
             let w = lerp(8.0, 22.0, ease(on));
-            b.SetColor(&hex(if on > 0.5 { ACCENT } else { 0x544b41 }, lerp(0.9, 1.0, on)));
-            if on > 0.01 && on < 0.99 {
-                b.SetColor(&hex(mix(0x544b41, ACCENT, on), 1.0));
-            }
-            let r = rect(x, cy - 4.0, w, 8.0);
-            rt.FillRoundedRectangle(&rr(r, 4.0), b);
+            let a = if on > 0.01 && on < 0.99 { 1.0 } else { lerp(0.9, 1.0, on) };
+            pen.fill(rect(x, cy - 4.0, w, 8.0), 4.0, hex(mix(0x544b41, ACCENT, on), a));
             self.ui.hits.push((Hit::Dot(i), rect(x - 3.0, cy - 10.0, w + 6.0, 20.0)));
             x += w + 6.0;
         }
+        let done = self.complete(self.step);
         let next = match self.step {
             0 => "Get started",
             s if s == STEPS - 1 => "Done",
-            s if !self.complete(s) => "Skip step",
+            _ if !done => "Skip step",
             _ => "Next",
         };
-        let nr = rect(W - 32.0 - 128.0, cy - 18.0, 128.0, 36.0);
-        self.button(rt, gfx, b, &f_button, Hit::Next, nr, next, self.complete(self.step));
+        self.button(pen, Hit::Next, rect(W - 160.0, cy - 18.0, 128.0, 36.0), next, done);
+        let back = rect(32.0, cy - 18.0, 96.0, 36.0);
         if self.step > 0 {
-            self.button(rt, gfx, b, &f_button, Hit::Back, rect(32.0, cy - 18.0, 96.0, 36.0), "Back", false);
+            self.button(pen, Hit::Back, back, "Back", false);
         } else {
-            let r = rect(32.0, cy - 18.0, 96.0, 36.0);
-            let hot = self.ui.hover == Some(Hit::Skip);
-            text(rt, gfx, b, &f_body, "Skip tour", r, if hot { TEXT } else { SUB }, 1.0, LEAD);
-            self.ui.hits.push((Hit::Skip, r));
+            let c = if self.ui.hover == Some(Hit::Skip) { TEXT } else { SUB };
+            pen.label(&f.body, "Skip tour", back, c, 1.0, LEAD);
+            self.ui.hits.push((Hit::Skip, back));
         }
     }
 
-    unsafe fn draw_stage(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        f_tray: &IDWriteTextFormat,
-        i: usize,
-        stage: D2D_RECT_F,
-        dx: f32,
-        a: f32,
-    ) {
+    /// What can be clicked, except on a page that is on its way in or out.
+    fn hit(&mut self, hit: Hit, r: D2D_RECT_F, a: f32) {
+        if a > 0.5 {
+            self.ui.hits.push((hit, r));
+        }
+    }
+
+    /// A card that can be clicked.
+    fn card(&mut self, pen: Pen, hit: Hit, r: D2D_RECT_F, hot: u32, a: f32) {
+        pen.fill(r, 8.0, hex(if self.ui.hover == Some(hit) { hot } else { CARD }, a));
+        self.hit(hit, r, a);
+    }
+
+    fn draw_stage(&mut self, pen: Pen, i: usize, dx: f32, a: f32) {
         let Some(p) = &self.pics else { return };
-        let (cx, cy) = ((stage.left + stage.right) / 2.0 + dx, (stage.top + stage.bottom) / 2.0);
+        let stage = STAGE_R;
+        let (w, h) = (stage.right - stage.left, stage.bottom - stage.top);
         match i {
             0 => {
                 if let Some(icon) = &p.icon {
-                    let s = 112.0;
-                    rt.DrawBitmap(
-                        icon,
-                        Some(&rect(cx - s / 2.0, cy - s / 2.0, s, s)),
-                        a,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
+                    let (x, y) = ((stage.left + stage.right) / 2.0 + dx, (stage.top + stage.bottom) / 2.0);
+                    pen.image(icon, rect(x - 56.0, y - 56.0, 112.0, 112.0), a);
                 }
             }
-            S_GLOW => {
+            S_GLOW if self.glow_as.0 != edge::OFF => {
                 // The real light, on a small screen.
-                let (w, h) = ((stage.right - stage.left) as i32, (stage.bottom - stage.top) as i32);
+                let (w, h) = (w as i32, h as i32);
                 let round = 5.6; // seconds between two songs
                 let song = (self.glow_as.0 == edge::SONGS).then_some(self.song_secs % round);
                 let colors = self.practice.as_ref().map(|p| p.notch.cover_colors().0);
-                if self.glow_as.0 != edge::OFF {
-                    let s = edge::Scene {
-                        style: self.glow_as.0,
-                        strength: self.glow_as.1,
-                        monitor: RECT { left: 0, top: 0, right: w, bottom: h },
-                        k: 0.5,
-                        bar: RECT { left: w / 2 - 100, top: 0, right: w / 2 + 100, bottom: 30 },
-                        playing: true,
-                        showcase: false,
-                        small: false,
-                        away: false,
-                        song: 0,
-                        cover_due: false,
-                        colors: colors.unwrap_or([DEFAULT_ACCENT; 3]),
-                    };
-                    if let Some(glow) = bitmap_of(rt, &edge::picture(&s, song, &self.flow), w as u32, h as u32) {
-                        draw_bitmap_rounded(rt, &glow, stage, 8.0, a);
-                    }
+                let s = edge::Scene {
+                    style: self.glow_as.0,
+                    strength: self.glow_as.1,
+                    monitor: RECT { left: 0, top: 0, right: w, bottom: h },
+                    k: 0.5,
+                    bar: RECT { left: w / 2 - 100, top: 0, right: w / 2 + 100, bottom: 30 },
+                    playing: true,
+                    colors: colors.unwrap_or([DEFAULT_ACCENT; 3]),
+                    ..Default::default()
+                };
+                if let Some(glow) = bitmap_of(pen.rt, &edge::picture(&s, song, &self.flow), w as u32, h as u32) {
+                    draw_bitmap_rounded(pen.rt, &glow, stage, 8.0, a);
                 }
             }
             S_ROOM => {
                 // A window that fills the screen, with its tabs where the notch is.
-                let r = D2D_RECT_F { left: stage.left + dx, right: stage.right + dx, ..stage };
-                b.SetColor(&hex(0x2a3138, a));
-                rt.FillRoundedRectangle(&rr(rect(r.left, r.top, r.right - r.left, 50.0), 8.0), b);
-                b.SetColor(&hex(STAGE, a));
-                rt.FillRectangle(&rect(r.left, r.top + 34.0, r.right - r.left, 16.0), b);
-
+                let (left, top) = (stage.left + dx, stage.top);
+                pen.fill(rect(left, top, w, 50.0), 8.0, hex(0x2a3138, a));
+                pen.block(rect(left, top + 34.0, w, 16.0), hex(STAGE, a));
                 for (i, w) in [118.0, 96.0, 96.0, 96.0].into_iter().enumerate() {
-                    let x = r.left + 10.0 + if i == 0 { 0.0 } else { 24.0 + i as f32 * 102.0 };
-                    b.SetColor(&hex(if i == 0 { 0x46525c } else { 0x323b43 }, a));
-                    rt.FillRoundedRectangle(&rr(rect(x, r.top + 8.0, w, 26.0), 5.0), b);
+                    let x = left + 10.0 + if i == 0 { 0.0 } else { 24.0 + i as f32 * 102.0 };
+                    pen.fill(rect(x, top + 8.0, w, 26.0), 5.0, hex(if i == 0 { 0x46525c } else { 0x323b43 }, a));
                 }
-                b.SetColor(&hex(0x323b43, a));
                 for (i, w) in [250.0, 380.0, 340.0, 200.0].into_iter().enumerate() {
-                    let y = r.top + 66.0 + i as f32 * 28.0;
-                    rt.FillRoundedRectangle(&rr(rect(r.left + 40.0, y, w, 12.0), 4.0), b);
+                    pen.fill(rect(left + 40.0, top + 66.0 + i as f32 * 28.0, w, 12.0), 4.0, hex(0x323b43, a));
                 }
             }
             S_FINISH => {
                 // a taskbar along the bottom, with the tray icon picked out
-                let tb =
-                    D2D_RECT_F { left: stage.left, top: stage.bottom - 40.0, right: stage.right, bottom: stage.bottom };
-                b.SetColor(&hex(0x15191d, a));
-                rt.FillRectangle(&tb, b);
-                let ty = tb.top + 20.0;
-                let mut x = tb.right - 18.0;
-                if let Some(fs) = self.fonts.as_ref().map(|f| f.small.clone()) {
-                    text(rt, gfx, b, &fs, "10:24", rect(x - 44.0 + dx, ty - 10.0, 44.0, 20.0), 0xd4cab8, a, TRAIL);
+                let top = stage.bottom - 40.0;
+                pen.block(D2D_RECT_F { top, ..stage }, hex(0x15191d, a));
+                let (x, cy) = (stage.right + dx, top + 20.0);
+                let sign =
+                    |glyph, x| pen.label(&pen.f.tray, glyph, rect(x, cy - 10.0, 20.0, 20.0), 0xd4cab8, a, CENTER);
+                pen.label(&pen.f.small, "10:24", rect(x - 62.0, cy - 10.0, 44.0, 20.0), 0xd4cab8, a, TRAIL);
+                sign("\u{E767}", x - 104.0);
+                sign("\u{E701}", x - 134.0);
+                let tray = rect(x - 176.0, cy - 16.0, 32.0, 32.0);
+                pen.fill(tray, 6.0, hex(0x2a3138, a));
+                pen.outline(tray, 6.0, 1.5, hex(ACCENT, a));
+                if let Some(icon) = &p.icon_small {
+                    pen.image(icon, rect(x - 169.0, cy - 9.0, 18.0, 18.0), a);
                 }
-                x -= 46.0;
-                for g in ["\u{E767}", "\u{E701}"] {
-                    x -= 30.0;
-                    text(rt, gfx, b, f_tray, g, rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xd4cab8, a, CENTER);
-                }
-                x -= 36.0;
-                b.SetColor(&hex(0x2a3138, a));
-                rt.FillRoundedRectangle(&rr(rect(x - 16.0 + dx, ty - 16.0, 32.0, 32.0), 6.0), b);
-                b.SetColor(&hex(ACCENT, a));
-                rt.DrawRoundedRectangle(&rr(rect(x - 16.0 + dx, ty - 16.0, 32.0, 32.0), 6.0), b, 1.5, None);
-                if let Some(ic) = &p.icon_small {
-                    rt.DrawBitmap(
-                        ic,
-                        Some(&rect(x - 9.0 + dx, ty - 9.0, 18.0, 18.0)),
-                        a,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-                x -= 34.0;
-                text(rt, gfx, b, f_tray, "\u{E70E}", rect(x - 10.0 + dx, ty - 10.0, 20.0, 20.0), 0xd4cab8, a, CENTER);
+                sign("\u{E70E}", x - 204.0);
                 // a label pointing at it
-                let lw = 118.0;
-                let lr = rect(x + 34.0 - lw / 2.0 + dx, tb.top - 44.0, lw, 30.0);
-                b.SetColor(&hex(0x2a3138, a));
-                rt.FillRoundedRectangle(&rr(lr, 6.0), b);
-                if let Some(fs) = self.fonts.as_ref().map(|f| f.small.clone()) {
-                    text(rt, gfx, b, &fs, "Music Notch", lr, TEXT, a, CENTER);
-                }
+                let name = rect(x - 219.0, top - 44.0, 118.0, 30.0);
+                pen.fill(name, 6.0, hex(0x2a3138, a));
+                pen.label(&pen.f.small, "Music Notch", name, TEXT, a, CENTER);
             }
             _ => {}
         }
     }
 
     /// The pretend player window that comes up when the cover is clicked.
-    unsafe fn draw_player(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, stage: D2D_RECT_F) {
+    fn draw_player(&self, pen: Pen) {
         let t = self.player.value;
-        let Some(f) = self.fonts.as_ref().filter(|_| t > 0.002) else { return };
+        if t <= 0.002 {
+            return;
+        }
         let (w, h) = (300.0, 68.0);
-        let r = rect((stage.left + stage.right - w) / 2.0, stage.bottom - h * t, w, h + 20.0);
+        let r = rect((STAGE_R.left + STAGE_R.right - w) / 2.0, STAGE_R.bottom - h * t, w, h + 20.0);
         let a = clamp01(t * 1.5);
-        b.SetColor(&hex(0x2c353d, a));
-        rt.FillRoundedRectangle(&rr(r, 8.0), b);
-        b.SetColor(&hex(0x46525c, a));
-        rt.DrawRoundedRectangle(&rr(r, 8.0), b, 1.0, None);
-        text(rt, gfx, b, &f.button, "Your music player", rect(r.left, r.top + 12.0, w, 22.0), TEXT, a, CENTER);
+        pen.fill(r, 8.0, hex(0x2c353d, a));
+        pen.outline(r, 8.0, 1.0, hex(0x46525c, a));
+        pen.label(&pen.f.button, "Your music player", rect(r.left, r.top + 12.0, w, 22.0), TEXT, a, CENTER);
         let sub = "Its window comes to the front";
-        text(rt, gfx, b, &f.small, sub, rect(r.left, r.top + 34.0, w, 20.0), 0xb4bcc4, a, CENTER);
+        pen.label(&pen.f.small, sub, rect(r.left, r.top + 34.0, w, 20.0), 0xb4bcc4, a, CENTER);
     }
 
-    unsafe fn draw_tasks(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        step: usize,
-        dx: f32,
-        a: f32,
-    ) {
-        let Some(f) = &self.fonts else { return };
-        let (gap, h) = (12.0, 64.0);
-        let w = (W - 64.0 - gap * (TASKS - 1) as f32) / TASKS as f32;
+    fn draw_tasks(&self, pen: Pen, step: usize, dx: f32, a: f32) {
         let current = self.done[step].iter().position(|d| !d);
         for (i, label) in DO[step].iter().enumerate().filter(|(_, l)| !l.is_empty()) {
-            let r = rect(32.0 + dx + i as f32 * (w + gap), 364.0, w, h);
+            let r = third(i, dx);
             let t = self.checks[step][i].value;
             let now = current == Some(i);
-            b.SetColor(&hex(if now { 0x26221e } else { 0x1c1916 }, a));
-            rt.FillRoundedRectangle(&rr(r, 8.0), b);
-            let c = v2(r.left + 26.0, r.top + h / 2.0);
+            pen.fill(r, 8.0, hex(if now { CARD_HOT } else { CARD }, a));
+            let c = v2(r.left + 26.0, r.top + 32.0);
             if t < 0.99 {
-                b.SetColor(&hex(if now { ACCENT } else { 0x655a4e }, a * clamp01(1.0 - t)));
-                rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 10.5, radiusY: 10.5 }, b, 1.5, None);
+                pen.ring(c, 10.5, 1.5, hex(if now { ACCENT } else { 0x655a4e }, a * clamp01(1.0 - t)));
             }
             if t > 0.01 {
-                b.SetColor(&hex(ACCENT, a));
-                rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 11.0 * t, radiusY: 11.0 * t }, b);
-                b.SetColor(&hex(0x1a0d0a, a * clamp01(t)));
+                pen.disc(c, 11.0 * t, hex(ACCENT, a));
+                pen.color(hex(0x1a0d0a, a * clamp01(t)));
                 let p = |x: f32, y: f32| v2(c.X + x * t, c.Y + y * t);
-                rt.DrawLine(p(-4.5, 0.2), p(-1.4, 3.4), b, 2.0, None);
-                rt.DrawLine(p(-1.9, 3.4), p(4.6, -3.4), b, 2.0, None);
+                unsafe {
+                    pen.rt.DrawLine(p(-4.5, 0.2), p(-1.4, 3.4), pen.b, 2.0, None);
+                    pen.rt.DrawLine(p(-1.9, 3.4), p(4.6, -3.4), pen.b, 2.0, None);
+                }
             }
             let color = if self.done[step][i] { SUB } else { TEXT };
-            text(rt, gfx, b, &f.task, label, rect(r.left + 48.0, r.top, w - 56.0, h), color, a, LEAD);
+            let text = D2D_RECT_F { left: r.left + 48.0, right: r.right - 8.0, ..r };
+            pen.label(&pen.f.task, label, text, color, a, LEAD);
         }
     }
 
     /// The third card of the drag-to-skip step: use it on the real notch.
-    unsafe fn draw_swipe(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
-        let Some(f_task) = self.fonts.as_ref().map(|f| f.task.clone()) else { return };
-        let (w, h) = ((W - 64.0 - 24.0) / 3.0, 64.0);
-        let r = rect(W - 32.0 - w + dx, 364.0, w, h);
-        b.SetColor(&hex(if self.ui.hover == Some(Hit::Swipe) { 0x26221e } else { 0x1c1916 }, a));
-        rt.FillRoundedRectangle(&rr(r, 8.0), b);
-        let label = "Use this on my notch";
-        text(rt, gfx, b, &f_task, label, rect(r.left + 16.0, r.top, w - 84.0, h), TEXT, a, LEAD);
-        switch(rt, b, rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a, 0x26221e, ACCENT, 6.0);
-        if a > 0.5 {
-            self.ui.hits.push((Hit::Swipe, r));
-        }
+    fn draw_swipe(&mut self, pen: Pen, dx: f32, a: f32) {
+        let r = third(2, dx);
+        self.card(pen, Hit::Swipe, r, CARD_HOT, a);
+        let text = D2D_RECT_F { left: r.left + 16.0, right: r.right - 68.0, ..r };
+        pen.label(&pen.f.task, "Use this on my notch", text, TEXT, a, LEAD);
+        pen.switch(rect(r.right - 56.0, r.top + 22.0, 40.0, 20.0), self.swipe.value, a, 0x26221e, 6.0);
     }
 
-    unsafe fn draw_styles(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
-        let Some((f_label, f_opt)) = self.fonts.as_ref().map(|f| (f.task.clone(), f.small.clone())) else { return };
-        let (cw, ch, gap) = ((W - 64.0 - 12.0) / 2.0, 42.0, 8.0);
+    fn draw_styles(&mut self, pen: Pen, dx: f32, a: f32) {
         for (i, (name, options)) in STYLES.iter().enumerate() {
-            let x = 32.0 + dx + (i % 2) as f32 * (cw + 12.0);
-            let y = 354.0 + (i / 2) as f32 * (ch + gap);
-            b.SetColor(&hex(0x1c1916, a));
-            rt.FillRoundedRectangle(&rr(rect(x, y, cw, ch), 8.0), b);
-            text(rt, gfx, b, &f_label, name, rect(x + 14.0, y, 70.0, ch), TEXT, a, LEAD);
-            let ow = 94.0;
-            let x0 = x + cw - 6.0 - ow * 2.0;
+            let r = half(i, dx);
+            pen.fill(r, 8.0, hex(CARD, a));
+            pen.label(&pen.f.task, name, rect(r.left + 14.0, r.top, 70.0, 42.0), TEXT, a, LEAD);
+            let (ow, y) = (94.0, r.top + 6.0);
+            let x = r.right - 6.0 - ow * 2.0;
             let t = self.styles[i].value;
-            b.SetColor(&hex(0x12100e, a));
-            rt.FillRoundedRectangle(&rr(rect(x0, y + 6.0, ow * 2.0, ch - 12.0), 6.0), b);
-            b.SetColor(&hex(0x433c34, a));
-            rt.FillRoundedRectangle(&rr(rect(x0 + 2.0 + (ow * t), y + 8.0, ow - 4.0, ch - 16.0), 5.0), b);
+            pen.fill(rect(x, y, ow * 2.0, 30.0), 6.0, hex(0x12100e, a));
+            pen.fill(rect(x + 2.0 + ow * t, y + 2.0, ow - 4.0, 26.0), 5.0, hex(0x433c34, a));
             for (o, label) in options.iter().enumerate() {
-                let r = rect(x0 + o as f32 * ow, y + 6.0, ow, ch - 12.0);
-                let on = (t > 0.5) == (o == 1);
-                let hot = self.ui.hover == Some(Hit::Style(i, o));
-                let inner = rect(r.left + 4.0, r.top, ow - 8.0, ch - 12.0);
-                text(rt, gfx, b, &f_opt, label, inner, if on || hot { TEXT } else { SUB }, a, CENTER);
-                if a > 0.5 {
-                    self.ui.hits.push((Hit::Style(i, o), r));
-                }
+                let (hit, r) = (Hit::Style(i, o), rect(x + o as f32 * ow, y, ow, 30.0));
+                let bright = (t > 0.5) == (o == 1) || self.ui.hover == Some(hit);
+                let inner = D2D_RECT_F { left: r.left + 4.0, right: r.right - 4.0, ..r };
+                pen.label(&pen.f.small, label, inner, if bright { TEXT } else { SUB }, a, CENTER);
+                self.hit(hit, r, a);
             }
         }
     }
 
     /// The glow's styles in one row, and what following the music takes.
-    unsafe fn draw_glows(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
-        let Some((f_opt, f_note)) = self.fonts.as_ref().map(|f| (f.task.clone(), f.body.clone())) else { return };
+    fn draw_glows(&mut self, pen: Pen, dx: f32, a: f32) {
         let r = rect(32.0 + dx, 360.0, W - 64.0, 44.0);
-        b.SetColor(&hex(0x1c1916, a));
-        rt.FillRoundedRectangle(&rr(r, 8.0), b);
+        pen.fill(r, 8.0, hex(CARD, a));
         let w = (r.right - r.left - 8.0) / GLOWS.len() as f32;
-        b.SetColor(&hex(0x433c34, a));
-        rt.FillRoundedRectangle(&rr(rect(r.left + 4.0 + self.glow.value * w, r.top + 4.0, w, 36.0), 6.0), b);
+        pen.fill(rect(r.left + 4.0 + self.glow.value * w, r.top + 4.0, w, 36.0), 6.0, hex(0x433c34, a));
         for (i, name) in GLOWS.into_iter().enumerate() {
             let o = rect(r.left + 4.0 + i as f32 * w, r.top, w, 44.0);
             let on = self.glow_as.0 == i as i32 || self.ui.hover == Some(Hit::Glow(i));
-            text(rt, gfx, b, &f_opt, name, o, if on { TEXT } else { SUB }, a, CENTER);
-            if a > 0.5 {
-                self.ui.hits.push((Hit::Glow(i), o));
-            }
+            pen.label(&pen.f.task, name, o, if on { TEXT } else { SUB }, a, CENTER);
+            self.hit(Hit::Glow(i), o, a);
         }
         let note = "To follow the music it listens to what your PC plays. No sound is saved or sent.";
-        text(rt, gfx, b, &f_note, note, rect(40.0 + dx, 414.0, W - 80.0, 26.0), SUB, a, CENTER);
+        pen.label(&pen.f.body, note, rect(40.0 + dx, 414.0, W - 80.0, 26.0), SUB, a, CENTER);
     }
 
     /// Switches for windows and apps, and the way to the app list.
-    unsafe fn draw_room(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
-        let Some((f_label, f_icon)) = self.fonts.as_ref().map(|f| (f.task.clone(), f.tray.clone())) else { return };
-        let (cw, ch, gap) = ((W - 64.0 - 12.0) / 2.0, 42.0, 8.0);
+    fn draw_room(&mut self, pen: Pen, dx: f32, a: f32) {
         for i in 0..=ROOM.len() {
-            let r = rect(32.0 + dx + (i % 2) as f32 * (cw + 12.0), 354.0 + (i / 2) as f32 * (ch + gap), cw, ch);
-            let hit = if i < ROOM.len() { Hit::Room(i) } else { Hit::Apps };
-            b.SetColor(&hex(if self.ui.hover == Some(hit) { 0x26221e } else { 0x1c1916 }, a));
-            rt.FillRoundedRectangle(&rr(r, 8.0), b);
-            let label = ROOM.get(i).map_or("Choose my music apps", |r| r.0);
-            text(rt, gfx, b, &f_label, label, rect(r.left + 14.0, r.top, cw - 76.0, ch), TEXT, a, LEAD);
+            let r = half(i, dx);
+            let (hit, label) = ROOM.get(i).map_or((Hit::Apps, "Choose my music apps"), |r| (Hit::Room(i), r.0));
+            self.card(pen, hit, r, CARD_HOT, a);
+            let text = D2D_RECT_F { left: r.left + 14.0, right: r.right - 62.0, ..r };
+            pen.label(&pen.f.task, label, text, TEXT, a, LEAD);
             match self.room.get(i) {
-                Some(on) => {
-                    let sw = rect(r.right - 54.0, r.top + 11.0, 40.0, 20.0);
-                    switch(rt, b, sw, on.value, a, 0x26221e, ACCENT, 6.0);
-                }
-                None => {
-                    let at = rect(r.right - 34.0, r.top, 20.0, ch);
-                    text(rt, gfx, b, &f_icon, "\u{E76C}", at, SUB, a, CENTER);
-                }
-            }
-            if a > 0.5 {
-                self.ui.hits.push((hit, r));
+                Some(on) => pen.switch(rect(r.right - 54.0, r.top + 11.0, 40.0, 20.0), on.value, a, 0x26221e, 6.0),
+                None => chevron(pen, r, a),
             }
         }
     }
 
-    unsafe fn draw_startup(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, dx: f32, a: f32) {
-        let Some(f_body) = self.fonts.as_ref().map(|f| f.button.clone()) else { return };
-        let x0 = (W - (290.0 + 12.0 + 190.0)) / 2.0 + dx;
-        let r = rect(x0, 384.0, 290.0, 40.0);
-        let hot = self.ui.hover == Some(Hit::Startup);
-        b.SetColor(&hex(if hot { 0x23201c } else { 0x1c1916 }, a));
-        rt.FillRoundedRectangle(&rr(r, 8.0), b);
-        text(rt, gfx, b, &f_body, "Start with Windows", rect(r.left + 16.0, r.top, 200.0, 40.0), TEXT, a, LEAD);
-        self.sw.target = if self.startup { 1.0 } else { 0.0 };
-        switch(rt, b, rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a, 0x26221e, ACCENT, 6.0);
-        if a > 0.5 {
-            self.ui.hits.push((Hit::Startup, r));
-        }
-        let sr = rect(r.right + 12.0, r.top, 190.0, 40.0);
-        let hot = self.ui.hover == Some(Hit::Settings);
-        b.SetColor(&hex(if hot { 0x23201c } else { 0x1c1916 }, a));
-        rt.FillRoundedRectangle(&rr(sr, 8.0), b);
-        text(rt, gfx, b, &f_body, "Open Settings", rect(sr.left + 16.0, sr.top, 140.0, 40.0), TEXT, a, LEAD);
-        if let Some(fi) = self.fonts.as_ref().map(|f| f.tray.clone()) {
-            text(rt, gfx, b, &fi, "\u{E76C}", rect(sr.right - 34.0, sr.top, 20.0, 40.0), SUB, a, CENTER);
-        }
-        if a > 0.5 {
-            self.ui.hits.push((Hit::Settings, sr));
-        }
+    fn draw_startup(&mut self, pen: Pen, dx: f32, a: f32) {
+        let s = "Everything you saw here can be changed there, and more.";
+        pen.label(&pen.f.body, s, rect(40.0 + dx, 340.0, W - 80.0, 26.0), SUB, a, CENTER);
+        let r = rect((W - 492.0) / 2.0 + dx, 384.0, 290.0, 40.0);
+        self.card(pen, Hit::Startup, r, 0x23201c, a);
+        pen.label(&pen.f.button, "Start with Windows", rect(r.left + 16.0, r.top, 200.0, 40.0), TEXT, a, LEAD);
+        pen.switch(rect(r.right - 56.0, r.top + 10.0, 40.0, 20.0), self.sw.value, a, 0x26221e, 6.0);
+        let r = rect(r.right + 12.0, r.top, 190.0, 40.0);
+        self.card(pen, Hit::Settings, r, 0x23201c, a);
+        pen.label(&pen.f.button, "Open Settings", rect(r.left + 16.0, r.top, 140.0, 40.0), TEXT, a, LEAD);
+        chevron(pen, r, a);
     }
 
-    unsafe fn button(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        font: &IDWriteTextFormat,
-        hit: Hit,
-        r: D2D_RECT_F,
-        label: &str,
-        primary: bool,
-    ) {
-        let hov = self.ui.hover == Some(hit);
-        let down = hov && self.ui.pressed == Some(hit);
-        let fill = match (primary, hov, down) {
+    fn button(&mut self, pen: Pen, hit: Hit, r: D2D_RECT_F, label: &str, primary: bool) {
+        let hot = self.ui.hover == Some(hit);
+        let fill = match (primary, hot, hot && self.ui.pressed == Some(hit)) {
             (true, _, true) => 0xe24e2e,
             (true, true, _) => 0xff7550,
             (true, ..) => ACCENT,
@@ -1199,13 +1058,11 @@ impl Tour {
             (false, true, _) => 0x2e2a25,
             _ => 0x26221e,
         };
-        b.SetColor(&hex(fill, 1.0));
-        rt.FillRoundedRectangle(&rr(r, 6.0), b);
+        pen.fill(r, 6.0, hex(fill, 1.0));
         if !primary {
-            b.SetColor(&hex(0x35302a, 1.0));
-            rt.DrawRoundedRectangle(&rr(inset(r, 0.5), 6.0), b, 1.0, None);
+            pen.outline(inset(r, 0.5), 6.0, 1.0, hex(0x35302a, 1.0));
         }
-        text(rt, gfx, b, font, label, r, if primary { 0x1a0d0a } else { TEXT }, 1.0, CENTER);
+        pen.label(&pen.f.button, label, r, if primary { 0x1a0d0a } else { TEXT }, 1.0, CENTER);
         self.ui.hits.push((hit, r));
     }
 
@@ -1216,8 +1073,7 @@ impl Tour {
         if step != self.step {
             self.step = step;
             self.pos.target = step as f32;
-            self.last = Instant::now();
-            self.ui.invalidate();
+            self.wake();
         }
     }
 
@@ -1239,66 +1095,64 @@ impl Tour {
     pub fn on_up(&mut self, x: i32, y: i32) -> TourAction {
         let (lx, ly) = self.ui.logical(x, y);
         let Some(h) = self.ui.click(lx, ly) else { return TourAction::None };
+        self.last = Instant::now();
         match h {
-            Hit::Next if self.step == STEPS - 1 => TourAction::Done,
-            Hit::Next => {
-                self.go(self.step + 1);
-                TourAction::None
-            }
-            Hit::Back => {
-                self.go(self.step.saturating_sub(1));
-                TourAction::None
-            }
-            Hit::Dot(i) => {
-                self.go(i);
-                TourAction::None
-            }
+            Hit::Next if self.step == STEPS - 1 => return TourAction::Done,
+            Hit::Next => self.go(self.step + 1),
+            Hit::Back => self.go(self.step.saturating_sub(1)),
+            Hit::Dot(i) => self.go(i),
             Hit::Style(row, option) => {
                 // Clicking the variation already chosen just shows it again.
                 let act = match row {
                     // The timeline has a third style, not offered here, so always set it.
                     _ if row != 2 && self.styles[row].target as usize == option => Action::None,
                     0 => Action::Toggle(0),
-                    1 => Action::View(option as _),
-                    2 => Action::Timeline(option as _),
-                    _ => Action::Accent(option as _),
+                    1 => Action::Pick(Pick::View, option as _),
+                    2 => Action::Pick(Pick::Timeline, option as _),
+                    _ => Action::Pick(Pick::Accent, option as _),
                 };
-                TourAction::Style(row, act)
+                return TourAction::Style(row, act);
             }
-            Hit::Swipe => TourAction::Swipe,
-            Hit::Glow(i) => {
-                self.last = Instant::now();
-                TourAction::Set(Action::Edge(i as i32))
-            }
-            Hit::Room(i) => {
-                self.last = Instant::now();
-                TourAction::Set(Action::Toggle(ROOM[i].1))
-            }
-            Hit::Apps => TourAction::ChooseApps,
-            Hit::Skip => TourAction::Done,
-            Hit::Settings => TourAction::OpenSettings,
-            Hit::Startup => {
-                self.last = Instant::now();
-                TourAction::ToggleStartup
-            }
+            Hit::Swipe => return TourAction::Swipe,
+            Hit::Glow(i) => return TourAction::Set(Action::Pick(Pick::Edge, i as i32)),
+            Hit::Room(i) => return TourAction::Set(Action::Toggle(ROOM[i].1)),
+            Hit::Apps => return TourAction::ChooseApps,
+            Hit::Skip => return TourAction::Done,
+            Hit::Settings => return TourAction::OpenSettings,
+            Hit::Startup => return TourAction::ToggleStartup,
         }
+        TourAction::None
     }
 
     pub fn on_key(&mut self, vk: u16) -> TourAction {
         match vk {
             k if k == VK_RIGHT.0 => self.go(self.step + 1),
             k if k == VK_LEFT.0 => self.go(self.step.saturating_sub(1)),
-            k if k == VK_RETURN.0 => {
-                if self.step == STEPS - 1 {
-                    return TourAction::Done;
-                }
-                self.go(self.step + 1);
-            }
+            k if k == VK_RETURN.0 && self.step == STEPS - 1 => return TourAction::Done,
+            k if k == VK_RETURN.0 => self.go(self.step + 1),
             k if k == VK_ESCAPE.0 => return TourAction::Done,
             _ => {}
         }
         TourAction::None
     }
+}
+
+/// One of three cards side by side.
+fn third(i: usize, dx: f32) -> D2D_RECT_F {
+    let w = (W - 64.0 - 24.0) / 3.0;
+    rect(32.0 + dx + i as f32 * (w + 12.0), 364.0, w, 64.0)
+}
+
+/// One of four cards, two in a row.
+fn half(i: usize, dx: f32) -> D2D_RECT_F {
+    let w = (W - 64.0 - 12.0) / 2.0;
+    rect(32.0 + dx + (i % 2) as f32 * (w + 12.0), 354.0 + (i / 2) as f32 * 50.0, w, 42.0)
+}
+
+/// The arrow at the right of a card that leads somewhere.
+fn chevron(pen: Pen, r: D2D_RECT_F, a: f32) {
+    let at = D2D_RECT_F { left: r.right - 34.0, right: r.right - 14.0, ..r };
+    pen.label(&pen.f.tray, "\u{E76C}", at, SUB, a, CENTER);
 }
 
 fn copy_style(from: &Config, to: &mut Config) {

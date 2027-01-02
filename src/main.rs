@@ -51,11 +51,12 @@ use config::{autostart, Config};
 use gfx::Gfx;
 use media::Media;
 use notch::{Hud, Notch};
-use settings::{Action, SettingsWin, Sl};
+use settings::{Action, Pick, SettingsWin, Sl};
 use tour::{Tour, TourAction};
 use volume::Volume;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const MK_LBUTTON: usize = 1;
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_FOREGROUND: u32 = WM_APP + 3;
@@ -119,6 +120,33 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32)
+}
+
+/// How far the wheel turned.
+fn wheel(wp: WPARAM) -> i32 {
+    ((wp.0 >> 16) & 0xffff) as i16 as i32
+}
+
+/// Moving with no button down: the release went to another window, such as a
+/// prompt of Windows that came up in between.
+fn let_go(msg: u32, wp: WPARAM) -> bool {
+    msg == WM_MOUSEMOVE && wp.0 & MK_LBUTTON == 0
+}
+
+/// Runs `f` with the tour, if it is open.
+fn with_tour<R>(f: impl FnOnce(&mut Tour, &Gfx) -> R) -> Option<R> {
+    with_app(|a| a.tour.as_mut().map(|t| f(t, &a.gfx))).flatten()
+}
+
+/// Runs `f` with the settings window, if it is open.
+fn with_settings(f: impl FnOnce(&mut SettingsWin)) {
+    with_app(|a| a.settings.as_mut().map(f));
+}
+
+/// Shows a hand over what can be clicked.
+unsafe fn set_cursor(hand: bool) -> LRESULT {
+    SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
+    LRESULT(1)
 }
 
 fn main() {
@@ -431,31 +459,21 @@ fn apply(a: &mut App, act: Action) {
                 return;
             }
         }
-        Action::Anchor(i) => {
-            if a.cfg.anchor != i {
-                a.cfg.anchor = i;
-                a.cfg.x_off = 0; // Left/Right sit flush in the corner
-                save(a);
+        Action::Pick(what, i) => {
+            match what {
+                Pick::Anchor if a.cfg.anchor != i => (a.cfg.anchor, a.cfg.x_off) = (i, 0), // flush in the corner
+                Pick::Anchor => {}
+                Pick::View => a.cfg.idle_view = i,
+                Pick::Timeline => a.cfg.timeline = i,
+                Pick::Accent => a.cfg.accent_cover = i == 1,
+                Pick::Edge => a.cfg.edge_glow = i,
             }
-        }
-        Action::View(i) => {
-            a.cfg.idle_view = i;
-            save(a);
-        }
-        Action::Timeline(i) => {
-            a.cfg.timeline = i.clamp(0, 2);
-            save(a);
-        }
-        Action::Edge(i) => {
-            a.cfg.edge_glow = i.clamp(0, 3);
-            save(a);
-            sync_edge(a);
-            a.edge.sample();
-        }
-        Action::Accent(i) => {
-            a.cfg.accent_cover = i == 1;
             save(a);
             a.notch.retint(&a.cfg);
+            if what == Pick::Edge {
+                sync_edge(a);
+                a.edge.sample();
+            }
         }
         Action::App(id) => {
             if let Some(app) = a.cfg.apps.iter_mut().find(|x| x.id == id) {
@@ -533,49 +551,41 @@ fn apply(a: &mut App, act: Action) {
 /// Also steps aside for games (even windowed) and for apps on the user's
 /// "always hide over" list, when they're in front on the notch's screen.
 fn check_fullscreen(a: &mut App) {
-    let mon = gfx::pick_monitor(&a.cfg);
-    a.covered = (a.cfg.hide_fullscreen || a.cfg.edge_glow != edge::OFF) && fullscreen::active_on(&mon.rect);
-    a.showcase = music_app_fills(a, &mon.rect);
-    a.docked = a.edge.is_used()
-        && apps::foreground_app().is_some_and(|(_, hwnd)| {
-            gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
-                .is_some_and(|m| m.rect == mon.rect)
-                && tuck::is_docked(hwnd)
-        });
-    let mut on = a.cfg.hide_fullscreen && a.covered;
-    if !on {
-        if let Some((path, hwnd)) = apps::foreground_app() {
-            let same_screen = gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
-                .is_some_and(|m| m.rect == mon.rect);
-            let lower = path.to_lowercase();
-            let exe = lower.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
-            if same_screen && a.cfg.hide_apps.contains(&exe) {
-                on = true;
-            } else if same_screen && a.cfg.hide_fullscreen {
-                let stale = a.games_at.is_none_or(|t| t.elapsed().as_secs() > 300);
-                if stale {
-                    a.games = fullscreen::known_games();
-                    a.games_at = Some(std::time::Instant::now());
-                }
-                on = a.games.contains(&lower);
-            }
-        }
+    let screen = a.notch.screen().rect;
+    let front = apps::foreground_app();
+    if let Some((path, _)) = &front {
+        a.last_app = Some(path.clone());
     }
+    // Only what is on the notch's screen matters from here on.
+    let front = front.filter(|(_, hwnd)| {
+        gfx::mon_info(unsafe { MonitorFromWindow(*hwnd, MONITOR_DEFAULTTONEAREST) }).is_some_and(|m| m.rect == screen)
+    });
+    a.covered = (a.cfg.hide_fullscreen || a.cfg.edge_glow != edge::OFF) && fullscreen::active_on(&screen);
+    a.showcase = front.as_ref().is_some_and(|(path, hwnd)| music_app_fills(a, path, *hwnd, &screen));
+    a.docked = a.edge.is_used() && front.as_ref().is_some_and(|(_, hwnd)| tuck::is_docked(*hwnd));
+    let on = (a.cfg.hide_fullscreen && a.covered) || front.is_some_and(|(path, _)| hides_over(a, &path.to_lowercase()));
     // First, so it comes back as a strip if that's what it will be.
     watch_windows(a, on, a.notch.track.active);
     a.notch.set_suppressed(on, &a.gfx, &a.cfg);
     sync_edge(a);
 }
 
-/// Whether one of the apps chosen in Settings is in front and fills the screen.
-fn music_app_fills(a: &mut App, screen: &RECT) -> bool {
-    let chosen = a.cfg.followed().filter(|l| a.cfg.app_glow && !l.is_empty());
-    let (Some(chosen), Some((path, hwnd))) = (chosen, apps::foreground_app()) else { return false };
-    let monitor = gfx::mon_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
-    if monitor.is_none_or(|m| m.rect != *screen) || !fullscreen::fills(hwnd, screen) {
-        return false;
+/// Whether an app is on the "always hide over" list, or a game.
+fn hides_over(a: &mut App, path: &str) -> bool {
+    if a.cfg.hide_apps.iter().any(|exe| path.rsplit(['\\', '/']).next() == Some(exe)) {
+        return true;
     }
-    let Some(exe) = apps::stem_of(&path) else { return false };
+    if a.cfg.hide_fullscreen && a.games_at.is_none_or(|t| t.elapsed().as_secs() > 300) {
+        a.games = fullscreen::known_games();
+        a.games_at = Some(std::time::Instant::now());
+    }
+    a.cfg.hide_fullscreen && a.games.contains(path)
+}
+
+/// Whether a window belongs to one of the apps chosen in Settings and fills the screen.
+fn music_app_fills(a: &mut App, path: &str, hwnd: HWND, screen: &RECT) -> bool {
+    let Some(chosen) = a.cfg.followed().filter(|l| a.cfg.app_glow && !l.is_empty()) else { return false };
+    let Some(exe) = apps::stem_of(path).filter(|_| fullscreen::fills(hwnd, screen)) else { return false };
     if apps::is_browser(&exe) || a.cfg.hide_apps.contains(&format!("{exe}.exe")) {
         return false;
     }
@@ -604,7 +614,7 @@ fn edge_scene(a: &App) -> edge::Scene {
         },
         strength: a.cfg.edge_strength,
         monitor,
-        k: gfx::pick_monitor(&a.cfg).dpi as f32 / 96.0,
+        k: a.notch.screen().dpi as f32 / 96.0,
         bar,
         playing: t.active && t.playing,
         showcase: a.showcase,
@@ -707,6 +717,13 @@ fn serve_hints(a: &mut App) {
     }
     if std::mem::take(&mut a.notch.hint_shown) {
         count_hint(a, |c| &mut c.volume_hint);
+    }
+}
+
+/// Mutes or unmutes the playing app, and says so on the notch.
+fn mute(a: &mut App) {
+    if let Some(muted) = a.volume.toggle_mute(&a.notch.track.app) {
+        a.notch.show_hud(Hud::Mute(muted));
     }
 }
 
@@ -851,10 +868,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
-            let over = with_app(|a| a.notch.over_button()).unwrap_or(false);
-            let c = LoadCursorW(None, if over { IDC_HAND } else { IDC_ARROW }).ok();
-            SetCursor(c);
-            return LRESULT(1);
+            return set_cursor(with_app(|a| a.notch.over_button()).unwrap_or(false));
         }
         WM_TIMER => {
             with_app(|a| match wp.0 {
@@ -921,19 +935,13 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             // Middle-click anywhere on the notch: mute / unmute the playing app.
             with_app(|a| {
                 if a.notch.track.active {
-                    let app = a.notch.track.app.clone();
-                    if let Some(muted) = a.volume.toggle_mute(&app) {
-                        a.notch.show_hud(Hud::Mute(muted));
-                    }
+                    mute(a);
                 }
             });
             return LRESULT(0);
         }
         WM_APP_FOREGROUND => {
             with_app(|a| {
-                if let Some((path, _)) = apps::foreground_app() {
-                    a.last_app = Some(path);
-                }
                 check_fullscreen(a);
                 if a.watch.is_some() {
                     look_soon(hwnd);
@@ -970,6 +978,9 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             with_app(|a| {
+                if let_go(msg, wp) && a.notch.let_go(&a.cfg) {
+                    save(a);
+                }
                 if a.notch.drag_move(&mut a.cfg) {
                     refresh_notch(a);
                 } else {
@@ -1002,15 +1013,11 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
                 if click.mute {
                     count_hint(a, |c| &mut c.mute_clicks);
-                    let app = a.notch.track.app.clone();
-                    if let Some(muted) = a.volume.toggle_mute(&app) {
-                        a.notch.show_hud(Hud::Mute(muted));
-                    }
+                    mute(a);
                 }
                 if click.focus {
                     count_hint(a, |c| &mut c.cover_clicks);
-                    let app = a.notch.track.app.clone();
-                    apps::focus(&app);
+                    apps::focus(&a.notch.track.app);
                 }
                 if click.dragged {
                     save(a);
@@ -1021,7 +1028,7 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_MOUSEHWHEEL => {
             // Sideways scroll (touchpads) over the notch: switch between players.
-            let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+            let delta = wheel(wp);
             let (sx, sy) = xy(lp);
             with_app(|a| {
                 let players = a.notch.track.players.clone();
@@ -1042,14 +1049,14 @@ unsafe extern "system" fn notch_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_MOUSEWHEEL => {
             // Scroll over the notch: change the playing app's volume.
-            let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+            let delta = wheel(wp);
             let (sx, sy) = xy(lp); // screen coordinates for wheel messages
             let handled = with_app(|a| {
                 if !a.cfg.scroll_volume || !a.notch.track.active || !a.notch.hit_screen(&a.cfg, sx, sy) {
                     return false;
                 }
                 let step = delta as f32 / WHEEL_DELTA as f32 * 0.04; // 4% per notch
-                if let Some((level, _)) = a.volume.nudge(&a.notch.track.app, step) {
+                if let Some(level) = a.volume.nudge(&a.notch.track.app, step) {
                     a.notch.show_hud(Hud::Volume(level));
                 }
                 a.notch.scrolled();
@@ -1111,17 +1118,21 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
-            with_app(|a| a.settings.as_mut().map(|s| s.ui.resize()));
+            with_settings(|s| s.ui.resize());
             return LRESULT(0);
         }
         WM_TIMER => {
-            with_app(|a| a.settings.as_mut().map(|s| s.tick()));
+            with_settings(|s| s.tick());
             return LRESULT(0);
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = xy(lp);
             capture(hwnd, msg);
             with_app(|a| {
+                if let_go(msg, wp) {
+                    let act = a.settings.as_mut().map_or(Action::None, |s| s.let_go(&a.cfg));
+                    apply(a, act);
+                }
                 let Some(s) = a.settings.as_mut() else { return };
                 let act = match msg {
                     WM_MOUSEMOVE => s.on_move(x, y, &a.cfg),
@@ -1133,7 +1144,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
+            let delta = wheel(wp);
             let (x, y) = xy(lp);
             let mut p = POINT { x, y };
             let _ = ScreenToClient(hwnd, &mut p);
@@ -1146,12 +1157,12 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            with_app(|a| a.settings.as_mut().map(|s| s.on_leave()));
+            with_settings(|s| s.on_leave());
             return LRESULT(0);
         }
         WM_DPICHANGED => {
             let r = *(lp.0 as *const RECT);
-            with_app(|a| a.settings.as_mut().map(|s| s.dpi_changed(&r)));
+            with_settings(|s| s.dpi_changed(&r));
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -1177,15 +1188,15 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.ui.resize()));
+            with_tour(|t, _| t.ui.resize());
             return LRESULT(0);
         }
         WM_MOVE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.moved(&a.gfx)));
+            with_tour(|t, gfx| t.moved(gfx));
             return LRESULT(0);
         }
         WM_TIMER => {
-            with_app(|a| a.tour.as_mut().map(|t| t.on_timer()));
+            with_tour(|t, _| t.on_timer());
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -1222,16 +1233,14 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.on_leave()));
+            with_tour(|t, _| t.on_leave());
             return LRESULT(0);
         }
         WM_DPICHANGED => {
             let r = *(lp.0 as *const RECT);
-            with_app(|a| {
-                if let Some(t) = a.tour.as_mut() {
-                    t.dpi_changed(&r);
-                    t.moved(&a.gfx);
-                }
+            with_tour(|t, gfx| {
+                t.dpi_changed(&r);
+                t.moved(gfx);
             });
             return LRESULT(0);
         }
@@ -1252,9 +1261,8 @@ unsafe extern "system" fn tour_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn practice_wheel(wp: WPARAM, lp: LPARAM) {
-    let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
     let (sx, sy) = xy(lp);
-    with_app(|a| a.tour.as_mut().map(|t| t.practice_wheel(delta, sx, sy)));
+    with_tour(|t, _| t.practice_wheel(wheel(wp), sx, sy));
 }
 
 /// The practice notch on the tour's stage. Same input as the real one, but it
@@ -1264,43 +1272,39 @@ unsafe extern "system" fn practice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => {
-            let over = with_app(|a| a.tour.as_ref().is_some_and(|t| t.over_button())).unwrap_or(false);
-            SetCursor(LoadCursorW(None, if over { IDC_HAND } else { IDC_ARROW }).ok());
-            return LRESULT(1);
+            return set_cursor(with_tour(|t, _| t.over_button()).unwrap_or(false));
         }
         WM_TIMER if wp.0 == notch::T_ANIM => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_tick(&a.gfx, false)));
+            with_tour(|t, gfx| t.practice_tick(gfx, false));
         }
         WM_TIMER if wp.0 == notch::T_TUCK => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_tuck()));
+            with_tour(|t, _| t.practice_tuck());
         }
         WM_TIMER => {
             let _ = KillTimer(Some(hwnd), wp.0);
         }
         notch::WM_APP_FRAME => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_tick(&a.gfx, true)));
+            with_tour(|t, gfx| t.practice_tick(gfx, true));
         }
         WM_MOUSEMOVE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_move(&a.gfx, x, y)));
+            with_tour(|t, gfx| t.practice_move(gfx, x, y, let_go(msg, wp)));
         }
         WM_MOUSELEAVE => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_leave()));
+            with_tour(|t, _| t.practice_leave());
         }
         WM_LBUTTONDOWN => {
             SetCapture(hwnd);
-            with_app(|a| {
-                if let Some(t) = a.tour.as_mut() {
-                    t.ui.focus();
-                    t.practice_down(x, y);
-                }
+            with_tour(|t, _| {
+                t.ui.focus();
+                t.practice_down(x, y);
             });
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_up(&a.gfx, x, y)));
+            with_tour(|t, gfx| t.practice_up(gfx, x, y));
         }
         WM_MBUTTONUP => {
-            with_app(|a| a.tour.as_mut().map(|t| t.practice_mute()));
+            with_tour(|t, _| t.practice_mute());
         }
         WM_MOUSEWHEEL => practice_wheel(wp, lp),
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -1318,32 +1322,29 @@ fn snapshot(a: &mut App) {
     let Some(dir) = a.snapshot.clone() else { return };
     a.notch.set_suppressed(false, &a.gfx, &a.cfg); // also while something is full screen
     let _ = std::fs::create_dir_all(&dir);
-    if std::env::args().any(|x| x == "--record") {
-        let failed = record::run(&a.gfx, &dir).is_err();
-        unsafe { PostQuitMessage(failed as i32) };
-        return;
-    }
-    if std::env::args().any(|x| x == "--film") {
-        let failed = record::film(&a.gfx, &dir).is_err();
-        unsafe { PostQuitMessage(failed as i32) };
-        return;
-    }
-    if std::env::args().any(|x| x == "--frames") {
-        let failed = record::sequences(&a.gfx, &dir).is_err();
-        unsafe { PostQuitMessage(failed as i32) };
-        return;
-    }
-    if std::env::args().any(|x| x == "--bench") {
+    let asked = |flag: &str| std::env::args().any(|x| x == flag);
+    let worked = if asked("--record") {
+        record::run(&a.gfx, &dir).is_ok()
+    } else if asked("--film") {
+        record::film(&a.gfx, &dir).is_ok()
+    } else if asked("--frames") {
+        record::sequences(&a.gfx, &dir).is_ok()
+    } else if asked("--bench") {
         bench(a, &dir);
-        unsafe { PostQuitMessage(0) };
-        return;
-    }
-    if std::env::args().any(|x| x == "--glow") {
+        true
+    } else if asked("--glow") {
         glow_film(a, &dir);
-        unsafe { PostQuitMessage(0) };
-        return;
-    }
-    let demo = std::env::args().any(|x| x == "--demo");
+        true
+    } else {
+        pictures(a, &dir, asked("--demo"));
+        true
+    };
+    unsafe { PostQuitMessage(!worked as i32) };
+}
+
+/// Saves the notch, the settings window and the tour as PNGs.
+#[cfg(feature = "dev")]
+fn pictures(a: &mut App, dir: &str, demo: bool) {
     // Demo screenshots use default settings rather than the user's own (never saved;
     // the app quits right after).
     if demo {
@@ -1352,48 +1353,33 @@ fn snapshot(a: &mut App) {
         a.notch.demo(&a.gfx, &a.cfg);
     }
     let saved_view = a.cfg.idle_view;
-    for (hover, view, name) in
-        [(false, 0, "notch-collapsed"), (true, 0, "notch-expanded"), (false, 1, "notch-visualizer")]
-    {
-        a.cfg.idle_view = view; // not saved - screenshot only
+    let saved_expand = a.cfg.expand_on_hover;
+    // Open, closed, with a message, and the controls that come up when hovering
+    // doesn't open the player. What is changed here isn't saved.
+    for (name, hover, view, expand, hud) in [
+        ("collapsed", false, 0, saved_expand, None),
+        ("expanded", true, 0, saved_expand, None),
+        ("visualizer", false, 1, saved_expand, None),
+        ("volume", false, 0, saved_expand, Some(Hud::Volume(0.64))),
+        ("drawer", true, 0, false, None),
+        ("drawer-visualizer", true, 1, false, None),
+        ("muted", false, 1, false, Some(Hud::Mute(true))),
+    ] {
+        (a.cfg.idle_view, a.cfg.expand_on_hover) = (view, expand);
         a.notch.skip_name_intro();
         a.notch.force_hover = Some(hover);
         a.notch.update_targets(&a.cfg);
+        if let Some(hud) = hud {
+            a.notch.show_hud(hud);
+        }
         a.notch.settle();
         a.notch.render(&a.gfx, &a.cfg);
-        if !hover {
+        if !hover && hud.is_none() {
             a.notch.eq_frames(&a.gfx, &a.cfg, 6);
         }
-        a.notch.save_png(&a.gfx, &format!("{dir}\\{name}.png"));
+        a.notch.save_png(&a.gfx, &format!("{dir}\\notch-{name}.png"));
+        a.notch.clear_hud();
     }
-    // Volume overlay (shown while scrolling over the notch).
-    a.cfg.idle_view = 0;
-    a.notch.force_hover = Some(false);
-    a.notch.update_targets(&a.cfg);
-    a.notch.show_hud(Hud::Volume(0.64));
-    a.notch.settle();
-    a.notch.render(&a.gfx, &a.cfg);
-    a.notch.save_png(&a.gfx, &format!("{dir}\\notch-volume.png"));
-    a.notch.clear_hud();
-    // Hover drawer (expand-on-hover off), in both collapsed views, and the mute message.
-    let saved_expand = a.cfg.expand_on_hover;
-    a.cfg.expand_on_hover = false;
-    for (view, name) in [(0, "notch-drawer"), (1, "notch-drawer-visualizer")] {
-        a.cfg.idle_view = view;
-        a.notch.skip_name_intro();
-        a.notch.force_hover = Some(true);
-        a.notch.update_targets(&a.cfg);
-        a.notch.settle();
-        a.notch.render(&a.gfx, &a.cfg);
-        a.notch.save_png(&a.gfx, &format!("{dir}\\{name}.png"));
-    }
-    a.notch.force_hover = Some(false);
-    a.notch.update_targets(&a.cfg);
-    a.notch.show_hud(Hud::Mute(true));
-    a.notch.settle();
-    a.notch.render(&a.gfx, &a.cfg);
-    a.notch.save_png(&a.gfx, &format!("{dir}\\notch-muted.png"));
-    a.notch.clear_hud();
     a.cfg.expand_on_hover = saved_expand;
     a.cfg.idle_view = saved_view;
     // Demo screenshots show default options rather than the user's own settings.
@@ -1435,7 +1421,6 @@ fn snapshot(a: &mut App) {
         t.show_step(&a.gfx, &shown_cfg, step);
         let _ = t.save_png(&a.gfx, &format!("{dir}\\tour-{}.png", step + 1));
     }
-    unsafe { PostQuitMessage(0) };
 }
 
 /// `--snapshot <dir> --glow <style>`: the light around the screen while
@@ -1455,12 +1440,10 @@ fn glow_film(a: &App, dir: &str) {
         k: 0.5,
         bar: RECT { left: 300, top: 0, right: 420, bottom: 19 },
         playing: true,
-        showcase: false,
         small: std::env::args().any(|a| a == "--small"),
-        away: false,
         song: 1,
-        cover_due: false,
         colors: [[0.93, 0.28, 0.52], [0.52, 0.30, 0.95], [1.0, 0.55, 0.38]],
+        ..Default::default()
     };
     let mut split = audio::Splitter::new(48_000.0);
     let mut flow = edge::Flow::new(1);

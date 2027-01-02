@@ -2,9 +2,6 @@
 //! window drawn with Direct2D in logical pixels, with hover and press tracking
 //! for the things drawn on it, plus a few drawing helpers both use.
 
-// Drawing helpers take a render target, brush, fonts and geometry.
-#![allow(clippy::too_many_arguments)]
-
 use windows::{
     core::*,
     Win32::Foundation::*,
@@ -14,7 +11,17 @@ use windows::{
     Win32::UI::WindowsAndMessaging::*,
 };
 
-use crate::{anim::lerp, config::Config, gfx::*};
+use crate::{
+    anim::{clamp01, lerp},
+    config::Config,
+    gfx::*,
+};
+
+pub const BG: u32 = 0x12100e;
+pub const LINE: u32 = 0x2c2823;
+pub const TEXT: u32 = 0xefe7da;
+pub const SUB: u32 = 0xa89c8b;
+pub const ACCENT: u32 = 0xff5a36;
 
 pub const LEAD: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 pub const TRAIL: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
@@ -47,8 +54,7 @@ impl<H: Copy + PartialEq> Panel<H> {
         title: PCWSTR,
         style: WINDOW_STYLE,
         caption: u32,
-        w: f32,
-        h: f32,
+        (w, h): (f32, f32),
     ) -> Option<Self> {
         unsafe {
             let mon = pick_monitor(cfg);
@@ -220,49 +226,37 @@ impl<H: Copy + PartialEq> Panel<H> {
     }
 }
 
-/// Draws text in `r`, vertically centered.
-pub unsafe fn text(
-    rt: &ID2D1RenderTarget,
-    gfx: &Gfx,
-    b: &ID2D1SolidColorBrush,
-    fmt: &IDWriteTextFormat,
-    s: &str,
-    r: D2D_RECT_F,
-    color: u32,
-    alpha: f32,
-    align: DWRITE_TEXT_ALIGNMENT,
-) {
-    if let Some(t) = gfx.layout(s, fmt, r.right - r.left, r.bottom - r.top) {
-        let _ = t.l.SetTextAlignment(align);
-        let _ = t.l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        b.SetColor(&hex(color, alpha));
-        rt.DrawTextLayout(v2(r.left, r.top), &t.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+impl<F> Pen<'_, F> {
+    /// Draws text in `r`, vertically centered.
+    pub fn label(
+        &self,
+        font: &IDWriteTextFormat,
+        s: &str,
+        r: D2D_RECT_F,
+        color: u32,
+        alpha: f32,
+        align: DWRITE_TEXT_ALIGNMENT,
+    ) {
+        if let Some(t) = self.gfx.layout(s, font, r.right - r.left, r.bottom - r.top) {
+            unsafe {
+                let _ = t.l.SetTextAlignment(align);
+                let _ = t.l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+            self.write(&t, r.left, r.top, hex(color, alpha));
+        }
     }
-}
 
-/// An on/off switch, `v` of the way to on: an outlined track with a grey
-/// knob when off, filled with the accent and a white knob when on.
-pub unsafe fn switch(
-    rt: &ID2D1RenderTarget,
-    b: &ID2D1SolidColorBrush,
-    sw: D2D_RECT_F,
-    v: f32,
-    alpha: f32,
-    track: u32,
-    accent: u32,
-    knob: f32,
-) {
-    let t = v.clamp(0.0, 1.0);
-    b.SetColor(&hex(mix(track, accent, t), alpha));
-    rt.FillRoundedRectangle(&rr(sw, 10.0), b);
-    if t < 0.999 {
-        b.SetColor(&hex(0x9a8e7e, alpha * (1.0 - t)));
-        rt.DrawRoundedRectangle(&rr(inset(sw, 0.5), 9.5), b, 1.0, None);
+    /// An on/off switch, `v` of the way to on: an outlined track with a grey
+    /// knob when off, filled with the accent and a white knob when on.
+    pub fn switch(&self, r: D2D_RECT_F, v: f32, alpha: f32, track: u32, knob: f32) {
+        let t = clamp01(v);
+        self.fill(r, 10.0, hex(mix(track, ACCENT, t), alpha));
+        if t < 0.999 {
+            self.outline(inset(r, 0.5), 9.5, 1.0, hex(0x9a8e7e, alpha * (1.0 - t)));
+        }
+        let at = v2(lerp(r.left + 10.0, r.right - 10.0, v), (r.top + r.bottom) / 2.0);
+        self.disc(at, knob, hex(mix(0xd4cab8, 0xffffff, t), alpha));
     }
-    let kx = lerp(sw.left + 10.0, sw.right - 10.0, v);
-    b.SetColor(&hex(mix(0xd4cab8, 0xffffff, t), alpha));
-    let cy = (sw.top + sw.bottom) / 2.0;
-    rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, cy), radiusX: knob, radiusY: knob }, b);
 }
 
 /// `r` shrunk by `d` on every side.

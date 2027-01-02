@@ -287,27 +287,19 @@ pub mod autostart {
         unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
     }
 
+    /// A text in the registry, in any place under `key`.
+    pub fn read_text(key: HKEY, path: PCWSTR, name: PCWSTR) -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut size = size_of_val(&buf) as u32;
+        let to = Some(buf.as_mut_ptr() as *mut _);
+        unsafe { RegGetValueW(key, path, name, RRF_RT_REG_SZ, None, to, Some(&mut size)) }.ok().ok()?;
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
     /// Whether the exe the startup entry launches still exists.
     fn run_target_exists() -> bool {
-        let mut buf = [0u16; 1024];
-        let mut size = (buf.len() * 2) as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                RUN,
-                NAME,
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr() as *mut _),
-                Some(&mut size),
-            )
-            .is_ok()
-        };
-        if !ok {
-            return false;
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let cmd = String::from_utf16_lossy(&buf[..end]);
+        let cmd = read_text(HKEY_CURRENT_USER, RUN, NAME).unwrap_or_default();
         let path = cmd.trim().trim_start_matches('"').split('"').next().unwrap_or("").trim();
         !path.is_empty() && std::path::Path::new(path).exists()
     }
@@ -317,33 +309,18 @@ pub mod autostart {
     fn approval() -> Option<bool> {
         let mut buf = [0u8; 12];
         let mut size = buf.len() as u32;
-        let ok = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                APPROVED,
-                NAME,
-                RRF_RT_REG_BINARY,
-                None,
-                Some(buf.as_mut_ptr() as *mut _),
-                Some(&mut size),
-            )
-            .is_ok()
-        };
+        let to = Some(buf.as_mut_ptr() as *mut _);
+        let read =
+            unsafe { RegGetValueW(HKEY_CURRENT_USER, APPROVED, NAME, RRF_RT_REG_BINARY, None, to, Some(&mut size)) };
         // Low bit set (03, 07...) means disabled; 02/06 mean enabled.
-        (ok && size > 0).then(|| buf[0] & 1 == 0)
+        (read.is_ok() && size > 0).then(|| buf[0] & 1 == 0)
     }
 
     fn write_approval() {
         let flag: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let from = Some(flag.as_ptr() as *const _);
         unsafe {
-            let _ = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                APPROVED,
-                NAME,
-                REG_BINARY.0,
-                Some(flag.as_ptr() as *const _),
-                flag.len() as u32,
-            );
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME, REG_BINARY.0, from, flag.len() as u32);
         }
     }
 

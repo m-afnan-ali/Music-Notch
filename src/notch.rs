@@ -10,6 +10,8 @@
 
 use std::{ptr::null_mut, time::Instant};
 
+use windows_numerics::{Matrix3x2, Vector2};
+
 use windows::{
     core::*,
     Win32::Foundation::*,
@@ -160,6 +162,8 @@ const HINT_OUT_MS: f32 = 100.0;
 /// With reduced motion a new size fades in over this long.
 const DIP_MS: f32 = 150.0;
 
+type Pen<'a> = crate::gfx::Pen<'a, Fonts>;
+
 #[derive(Clone)]
 struct Fonts {
     col_b: IDWriteTextFormat,
@@ -192,7 +196,7 @@ impl Layouts {
 /// every frame and drawing the record and cover again costs far more.
 struct Mark {
     /// The label's center and the record's size (logical px).
-    c: windows_numerics::Vector2,
+    c: Vector2,
     r: f32,
     /// Where the cover ends: left of it the mark is hidden.
     edge: f32,
@@ -270,8 +274,8 @@ pub struct Notch {
     dib_h: i32,
     size: (i32, i32),
     pos: (i32, i32),
-    /// The screen the notch is on (for keeping the glow on it).
-    mon_rect: RECT,
+    /// The screen the notch is on. Asking Windows every time would be slow.
+    mon: Mon,
     /// Part of the surface currently shown as the window (x0, y0, x1, y1), physical px.
     shown: (i32, i32, i32, i32),
     eq_rect: D2D_RECT_F,
@@ -450,7 +454,7 @@ impl Notch {
             dib_h: 0,
             size: (0, 0),
             pos: (0, 0),
-            mon_rect: RECT::default(),
+            mon: Mon::default(),
             shown: (0, 0, 0, 0),
             eq_rect: D2D_RECT_F::default(),
             k: 1.0,
@@ -573,13 +577,13 @@ impl Notch {
 
     // ------------------------------------------------------------- placement
 
-    fn monitor(&self, cfg: &Config) -> Mon {
-        self.stage.clone().unwrap_or_else(|| pick_monitor(cfg))
+    /// The screen the notch is on.
+    pub fn screen(&self) -> &Mon {
+        &self.mon
     }
 
     pub fn reposition(&mut self, cfg: &Config) {
-        let mon = self.monitor(cfg);
-        self.mon_rect = mon.rect;
+        let mon = self.stage.clone().unwrap_or_else(|| pick_monitor(cfg));
         let k = mon.dpi as f32 / 96.0 * cfg.scale as f32 / 100.0;
         if (k - self.k).abs() > 0.01 {
             self.k = k;
@@ -611,6 +615,7 @@ impl Notch {
         };
         self.size = (w, h);
         self.pos = (x, top);
+        self.mon = mon;
     }
 
     /// Surface y (logical) that the pill's bottom edge sits on when growing upward.
@@ -643,7 +648,7 @@ impl Notch {
     fn strip_rect(&self, cfg: &Config) -> RECT {
         let k = self.k;
         let keep = if self.e_bottom {
-            strip::Keep::Bottom((self.mon_rect.bottom - self.pos.1).min(self.size.1))
+            strip::Keep::Bottom((self.mon.rect.bottom - self.pos.1).min(self.size.1))
         } else if self.grow_up {
             strip::Keep::Bottom((self.grow_line() * k).round() as i32)
         } else if self.e_top {
@@ -738,7 +743,7 @@ impl Notch {
             right: (x + w).round() as i32,
             bottom: (y + h).round() as i32,
         };
-        (bar, self.mon_rect)
+        (bar, self.mon.rect)
     }
 
     /// The area that wakes the strip, in screen pixels.
@@ -1205,6 +1210,15 @@ impl Notch {
         }
     }
 
+    /// Nobody can see it: no more frames until `kick`.
+    fn rest_clock(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_ANIM);
+        }
+        self.clock.set(0);
+        self.timer_ms = 0;
+    }
+
     /// A frame from the frame clock.
     pub fn on_frame(&mut self, gfx: &Gfx, cfg: &Config) {
         self.clock.pending.store(false, std::sync::atomic::Ordering::Release);
@@ -1214,13 +1228,8 @@ impl Notch {
     }
 
     pub fn tick(&mut self, gfx: &Gfx, cfg: &Config) {
-        if self.suppressed {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ANIM);
-            }
-            self.clock.set(0);
-            self.timer_ms = 0;
-            return;
+        if self.suppressed || self.hidden {
+            return self.rest_clock();
         }
         let now = Instant::now();
         self.now = now;
@@ -1479,7 +1488,7 @@ impl Notch {
         if w <= 0 || h <= 0 {
             return false;
         }
-        if !self.bits.is_null() && self.dib_size() == (w, h) {
+        if !self.bits.is_null() && (self.dib_w, self.dib_h) == (w, h) {
             return true;
         }
         unsafe {
@@ -1512,10 +1521,6 @@ impl Notch {
             self.dib_h = h;
         }
         true
-    }
-
-    fn dib_size(&self) -> (i32, i32) {
-        (self.dib_w, self.dib_h)
     }
 
     pub fn render(&mut self, gfx: &Gfx, cfg: &Config) {
@@ -1553,47 +1558,36 @@ impl Notch {
             if self.brush.is_none() {
                 self.brush = rt.CreateSolidColorBrush(&hex(0, 1.0), None).ok();
             }
+            let (Some(b), Some(f)) = (self.brush.clone(), self.fonts.clone()) else { return };
             for p in self.pictures.iter_mut().filter(|p| p.bmp.is_none()) {
-                p.bmp = p.px.as_ref().and_then(|(px, n)| bitmap_from_pixels(&rt, px, *n));
+                p.bmp = p.px.as_ref().and_then(|(px, n)| bitmap_of(&rt, px, *n, *n));
             }
             if self.badge.is_none() {
                 if let Some((px, n)) = &self.badge_px {
-                    self.badge = bitmap_from_pixels(&rt, px, *n);
+                    self.badge = bitmap_of(&rt, px, *n, *n);
                 }
             }
             let shown = self.visible_bounds(cfg);
             let partial = partial && shown == self.shown;
+            let open = partial && self.partial_open;
             // Bind only the pixels this frame changes. Direct2D copies the bound
             // area back to the bitmap on EndDraw, so a small rect = a cheap frame.
-            let region = if partial && self.partial_open {
-                RECT::default() // it has its own, below
-            } else if partial {
-                self.pixels(self.dirty_rect())
-            } else {
+            let region = if !partial {
                 RECT { left: shown.0, top: shown.1, right: shown.2, bottom: shown.3 }
-            };
-            if partial && self.partial_open {
-                let region = self.pixels(self.row_rect);
-                if self.row_due && region.right > region.left && region.bottom > region.top {
-                    if rt.BindDC(self.memdc, &region).is_err() {
-                        return;
-                    }
-                    self.org = (region.left as f32, region.top as f32);
-                    self.cur_dx = 0.0;
-                    rt.BeginDraw();
-                    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    rt.Clear(Some(&hex(0, 1.0)));
-                    rt.SetTransform(&self.xf());
-                    self.draw(&rt, gfx, cfg, true);
-                    self.end_draw(&rt);
-                }
-                self.paint_mark();
-            } else if region.right <= region.left || region.bottom <= region.top {
-                return;
-            } else if partial && self.partial_viz {
-                let a = clamp01(1.0 - self.expand.value * 2.2) * clamp01(self.presence.value);
-                self.raster_viz(&region, a, ease(self.viz.value));
+            } else if open && !self.row_due {
+                RECT::default() // only the record's mark
             } else {
+                self.pixels(self.dirty_rect())
+            };
+            let empty = region.right <= region.left || region.bottom <= region.top;
+            if empty && !open {
+                return;
+            }
+            let a = clamp01(1.0 - self.expand.value * 2.2) * clamp01(self.presence.value);
+            let vz = ease(self.viz.value);
+            if partial && self.partial_viz {
+                self.raster_viz(&region, a, vz);
+            } else if !empty {
                 if rt.BindDC(self.memdc, &region).is_err() {
                     return;
                 }
@@ -1601,34 +1595,27 @@ impl Notch {
                 self.cur_dx = 0.0;
                 rt.BeginDraw();
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                match (&self.brush, partial) {
+                rt.Clear(Some(&hex(0, partial as u8 as f32)));
+                rt.SetTransform(&self.xf());
+                let pen = Pen { rt: &rt, gfx, b: &b, f: &f };
+                if open || !partial {
+                    self.draw(pen, cfg, partial);
+                } else {
                     // The bars sit on solid black, so a bars-only frame is just
                     // "black rectangle + bars" - no shapes, text or images.
-                    (Some(b), true) => {
-                        rt.Clear(Some(&hex(0, 1.0)));
-                        rt.SetTransform(&self.xf());
-                        let a = clamp01(1.0 - self.expand.value * 2.2) * clamp01(self.presence.value);
-                        if self.partial_viz {
-                            self.draw_viz(&rt, gfx, b, self.viz_rect, a, ease(self.viz.value));
-                        } else if self.partial_text {
-                            let a = a * (1.0 - ease(self.viz.value));
-                            self.draw_eq_end(&rt, gfx, b, a);
-                            self.draw_marquee(&rt, b, self.text_rect, a, ease(self.change.value), 0.0);
-                        } else {
-                            self.draw_eq_end(&rt, gfx, b, a);
-                        }
-                    }
-                    _ => {
-                        rt.Clear(Some(&hex(0, 0.0)));
-                        rt.SetTransform(&self.xf());
-                        self.draw(&rt, gfx, cfg, false);
+                    let a = if self.partial_text { a * (1.0 - vz) } else { a };
+                    self.draw_eq_end(pen, a);
+                    if self.partial_text {
+                        self.draw_marquee(pen, self.text_rect, a, ease(self.change.value), 0.0);
                     }
                 }
                 self.end_draw(&rt);
                 if !partial {
                     self.lift_mark();
-                    self.paint_mark();
                 }
+            }
+            if open || !partial {
+                self.paint_mark();
             }
             if !partial || (self.partial_open && self.row_due) {
                 self.row_at = Instant::now();
@@ -1719,11 +1706,7 @@ impl Notch {
         }
         self.suppressed = on;
         if on {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), T_ANIM);
-            }
-            self.clock.set(0);
-            self.timer_ms = 0;
+            self.rest_clock();
             self.sync_shown();
         } else {
             self.render(gfx, cfg);
@@ -1733,8 +1716,8 @@ impl Notch {
     }
 
     /// Logical → bound-surface transform (DPI scale, sub-rect origin, swipe shift).
-    fn xf(&self) -> windows_numerics::Matrix3x2 {
-        windows_numerics::Matrix3x2 {
+    fn xf(&self) -> Matrix3x2 {
+        Matrix3x2 {
             M11: self.k,
             M12: 0.0,
             M21: 0.0,
@@ -1744,8 +1727,16 @@ impl Notch {
         }
     }
 
+    /// The same, moved by `x` and `y` and then scaled.
+    fn zoomed(&self, x: f32, y: f32, scale: f32) -> Matrix3x2 {
+        let m = self.xf();
+        Matrix3x2 { M11: m.M11 * scale, M22: m.M22 * scale, M31: m.M31 + x * self.k, M32: m.M32 + y * self.k, ..m }
+    }
+
     fn dirty_rect(&self) -> D2D_RECT_F {
-        if self.partial_viz {
+        if self.partial_open {
+            self.row_rect
+        } else if self.partial_viz {
             self.viz_rect
         } else if self.partial_text {
             self.text_band
@@ -1829,162 +1820,202 @@ impl Notch {
         }
     }
 
-    unsafe fn draw(&mut self, rt: &ID2D1RenderTarget, gfx: &Gfx, cfg: &Config, row_only: bool) {
-        let Some(b) = self.brush.clone() else { return };
+    fn draw(&mut self, pen: Pen, cfg: &Config, row_only: bool) {
         let r = self.pill_rect(cfg);
         let t = clamp01(self.expand.value);
         let tuck = clamp01(self.tuck.value);
-        let shape = if row_only { None } else { self.shape(gfx, r, t) };
-        if let Some(geo) = &shape {
-            b.SetColor(&hex(0x000000, 1.0));
-            rt.FillGeometry(geo, &b, None);
-            if tuck == 0.0 {
-                self.draw_outline(rt, &b, geo);
-            }
-        }
         // Tucking lays black over the content. Fading the content itself would
         // show the record through the cover.
         let dark = clamp01(tuck * 2.5);
-        self.draw_content(rt, gfx, cfg, &b, r, t, dark, row_only);
-        let Some(geo) = shape.filter(|_| tuck > 0.0) else { return };
-        b.SetColor(&hex(0x000000, dark));
-        rt.FillGeometry(&geo, &b, None);
-        if tuck > 0.3 {
-            let a = clamp01((tuck - 0.3) / 0.35) * clamp01(self.presence.value);
-            self.draw_strip(rt, &b, r, a);
+        if row_only {
+            return self.draw_content(pen, cfg, r, t, dark, true);
         }
-        self.draw_outline(rt, &b, &geo);
+        let Some(geo) = self.shape(pen.gfx, r, t) else { return };
+        let black = |a: f32| {
+            pen.color(hex(0x000000, a));
+            unsafe { pen.rt.FillGeometry(&geo, pen.b, None) };
+        };
+        black(1.0);
+        if tuck == 0.0 {
+            self.draw_outline(pen, &geo);
+        }
+        self.draw_content(pen, cfg, r, t, dark, false);
+        if tuck > 0.0 {
+            black(dark);
+            if tuck > 0.3 {
+                self.draw_strip(pen, r, clamp01((tuck - 0.3) / 0.35) * clamp01(self.presence.value));
+            }
+            self.draw_outline(pen, &geo);
+        }
     }
 
     /// Away from the screen's edges a faint line keeps it apart from dark windows.
-    unsafe fn draw_outline(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, geo: &ID2D1Geometry) {
+    fn draw_outline(&self, pen: Pen, geo: &ID2D1Geometry) {
         if self.floating() {
-            b.SetColor(&hex(0xffffff, 0.09));
-            rt.DrawGeometry(geo, b, 1.0 / self.k, None);
+            pen.color(hex(0xffffff, 0.09));
+            unsafe { pen.rt.DrawGeometry(geo, pen.b, 1.0 / self.k, None) };
         }
     }
 
     /// The strip: the song's progress as a thin line, dotted where it's still
     /// to come. All in pixels, so nothing is blurred.
-    unsafe fn draw_strip(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, a: f32) {
+    fn draw_strip(&self, pen: Pen, r: D2D_RECT_F, a: f32) {
         let (k, m) = (self.k, strip::marks(self.k));
         let (x0, x1) = (r.left * k + m.pad as f32, r.right * k - m.pad as f32);
         let cy = (r.top + r.bottom) / 2.0 * k;
-        rt.SetTransform(&windows_numerics::Matrix3x2 { M31: -self.org.0, M32: -self.org.1, ..identity() });
+        pen.transform(&Matrix3x2 { M31: -self.org.0, M32: -self.org.1, ..identity() });
         // Grey when paused, like the rest of the notch.
         let (play, accent, grey) = (clamp01(self.play.value), self.accent(), hex(GREY, 1.0));
         let grey = [grey.r, grey.g, grey.b];
         let color: [f32; 3] = std::array::from_fn(|i| lerp(grey[i], accent[i], play));
         let bar = |x: f32, w: f32, h: i32| {
             let round = (h as f32 / 2.0).min(k).min(w / 2.0);
-            rt.FillRoundedRectangle(&rr(rect(x, cy - h as f32 / 2.0, w, h as f32), round), b);
+            pen.bar(rect(x, cy - h as f32 / 2.0, w, h as f32), round);
         };
         let head = self.strip_line(x1 - x0).map(|head| x0 + head as f32);
         let (from, dots) = match head {
             Some(px) => (px + 3.0 * k, hex(GREY, a * 0.9)),
             None => (x0 - 1.0, rgb(color, a * lerp(0.9, 1.0, play))),
         };
-        b.SetColor(&dots);
         let mut x = x1 - m.nudge;
         while x > from {
-            rt.FillEllipse(&D2D1_ELLIPSE { point: v2(x, cy), radiusX: 0.9 * k, radiusY: 0.9 * k }, b);
+            pen.disc(v2(x, cy), 0.9 * k, dots);
             x -= m.pitch as f32;
         }
         if let Some(px) = head {
-            b.SetColor(&rgb(color, a));
+            pen.color(rgb(color, a));
             bar(x0, (px - x0).max(m.line as f32), m.line);
-            b.SetColor(&hex(PAPER, a));
+            pen.color(hex(PAPER, a));
             bar(px - (m.head.0 / 2) as f32, m.head.0 as f32, m.head.1);
         }
-        rt.SetTransform(&self.xf());
+        pen.transform(&self.xf());
     }
 
     /// Everything on the bar and the player. `dark` is how much black goes over it.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_content(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        cfg: &Config,
-        b: &ID2D1SolidColorBrush,
-        r: D2D_RECT_F,
-        t: f32,
-        dark: f32,
-        row_only: bool,
-    ) {
-        let Some(f) = self.fonts.clone() else { return };
+    fn draw_content(&mut self, pen: Pen, cfg: &Config, r: D2D_RECT_F, t: f32, dark: f32, row_only: bool) {
         let pres = clamp01(self.presence.value);
         if !row_only {
             self.buttons.clear();
-            self.cover_hit = None;
-            self.timeline_hit = None;
-            self.mark = None;
+            (self.cover_hit, self.timeline_hit, self.mark) = (None, None, None);
         }
         if dark >= 1.0 || (pres <= 0.01 && self.lay.title.is_none()) {
             return;
         }
+        let cy = (r.top + r.bottom) / 2.0;
 
         // Swipe-to-skip: content follows the finger, with a hint of what's next.
         let sw = self.swipe.value;
         let swiping = sw.abs() > 0.05;
         if swiping {
-            let hint = clamp01(sw.abs() / 24.0);
-            let cmd = if sw > 0.0 { Cmd::Next } else { Cmd::Prev };
-            let cy = (r.top + r.bottom) / 2.0;
-            let hx = if sw > 0.0 { r.left + 10.0 } else { r.right - 30.0 };
-            b.SetColor(&hex(0xffffff, pres * hint));
-            self.draw_icon(rt, gfx, b, cmd, rect(hx, cy - 10.0, 20.0, 20.0));
-            rt.PushAxisAlignedClip(
-                &D2D_RECT_F { left: r.left + 6.0, right: r.right - 6.0, ..r },
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            );
+            let (cmd, x) = if sw > 0.0 { (Cmd::Next, r.left + 10.0) } else { (Cmd::Prev, r.right - 30.0) };
+            pen.color(hex(0xffffff, pres * clamp01(sw.abs() / 24.0)));
+            self.draw_icon(pen, cmd, rect(x, cy - 10.0, 20.0, 20.0));
+            let clip = D2D_RECT_F { left: r.left + 6.0, right: r.right - 6.0, ..r };
+            unsafe { pen.rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
             self.cur_dx = sw;
-            rt.SetTransform(&self.xf());
+            pen.transform(&self.xf());
         }
         let pres = pres * (1.0 - clamp01(sw.abs() / 28.0) * 0.55);
 
-        // When the bar grows longer for its controls, the usual content keeps its
-        // width on the left and the controls fill the extra length on the right.
-        let crow = r;
-        let ph = crow.bottom - crow.top;
-        let ch = ease(self.change.value);
-        let cf = ease(self.cover_fade.value);
-        // A cover is a little smaller while it crossfades in.
-        let cover_size = if reduced() { 1.0 } else { lerp(0.86, 1.0, cf) };
-
         // --- cover: morphs between the two layouts
-        let cs = lerp(24.0, 64.0, t).min(ph.max(r.bottom - r.top) - 12.0).max(8.0);
-        let cy_col = crow.top + (ph - cs.min(ph - 12.0).max(8.0)) / 2.0;
-        let cover_r = rect(r.left + lerp(9.0, 18.0, t), lerp(cy_col, r.top + 18.0, t), cs, cs);
+        let h = r.bottom - r.top;
+        let cs = lerp(24.0, 64.0, t).min(h - 12.0).max(8.0);
+        let cover_r = rect(r.left + lerp(9.0, 18.0, t), lerp(r.top + (h - cs) / 2.0, r.top + 18.0, t), cs, cs);
         if pres > 0.5 {
             self.cover_hit = Some(cover_r);
         }
-        let radius = lerp(6.0, 13.0, t);
         // The record slides out from behind the cover as the player opens.
         let rec = ease(clamp01((t - 0.3) / 0.7));
         // The text keeps the place it has beside a record that is out.
         let peek = cs * 0.42 * rec;
-        let out = peek * self.swap.slide(self.now);
-        if rec > 0.002 && out >= 1.0 && !row_only {
-            let c = v2((cover_r.left + cover_r.right) / 2.0 + out, (cover_r.top + cover_r.bottom) / 2.0);
-            let label = self.label_color();
-            self.draw_record(rt, gfx, b, c, cs * 0.47, label, pres * clamp01(rec * 3.0));
-            let small = self.picture().px.is_some() && self.picture().arrival == Arrival::Crossfade;
-            let edge = cover_r.right - if small { cs * (1.0 - cover_size) / 2.0 } else { 0.0 };
+        if !row_only {
+            self.draw_cover(pen, cover_r, lerp(6.0, 13.0, t), rec, pres, dark);
+        }
+
+        let right = r.right - lerp(14.0, 18.0, t);
+        let tx = cover_r.right + lerp(10.0, 14.0, t) + peek;
+        let eq_w = 16.0;
+
+        // --- collapsed: song name (+ mini equalizer) or the visualizer
+        let hud = ease(self.hud.value);
+        let closed = clamp01(1.0 - t * 2.2) * pres;
+        let a_col = closed * (1.0 - hud);
+        let vz = ease(self.viz.value);
+        self.eq_rect = rect(right - eq_w, cy - 7.0, eq_w, 14.0);
+        self.viz_rect = D2D_RECT_F { left: tx, top: r.top + 6.0, right, bottom: r.bottom - 6.0 };
+        // Hovering with expand-on-hover off: the song name (or visualizer) slides
+        // away and a timeline takes its place, with buttons popping out at its sides.
+        let d = if t < 0.01 { ease(self.drawer.value) } else { 0.0 };
+        let a_row = a_col * (1.0 - d);
+        self.viz_hit = (vz > 0.5 && a_row > 0.5).then_some(self.viz_rect);
+        if a_row > 0.002 {
+            if vz < 0.999 {
+                let lift = if reduced() { 0.0 } else { vz * 10.0 + d * 10.0 };
+                self.draw_eq_end(pen, a_row * (1.0 - vz));
+                self.text_rect = D2D_RECT_F { left: tx, right: right - eq_w - 10.0, ..r };
+                // The strip a scrolling-title frame repaints: always solid black pill.
+                self.text_band =
+                    D2D_RECT_F { left: tx - 1.0, top: cy - 11.0, right: self.eq_rect.right + 1.0, bottom: cy + 11.0 };
+                self.draw_marquee(pen, self.text_rect, a_row * (1.0 - vz), ease(self.change.value), lift);
+            }
+            if vz > 0.001 {
+                self.draw_viz(pen, self.viz_rect, a_row, vz);
+                let sp = self.speaker.value(self.now);
+                if sp > 0.0 {
+                    self.hide_viz_end(pen, r, sp);
+                    self.draw_speaker_hint(pen, a_row * vz * sp);
+                }
+            }
+        }
+        if d > 0.002 {
+            self.draw_hover_bar(pen, r, (tx, right), d, a_col);
+        }
+        if hud > 0.002 && t < 0.5 {
+            self.draw_hud(pen, D2D_RECT_F { left: tx, right, ..r }, closed * hud);
+        }
+
+        // --- expanded: title, artist, controls, timeline
+        let a_exp = clamp01(t * 2.0 - 1.0) * pres;
+        if a_exp > 0.002 {
+            if !row_only {
+                self.draw_player(pen, r, cover_r, (tx, right), a_exp, hud);
+            }
+            let cy = r.bottom - 24.0 + (1.0 - a_exp) * 3.0;
+            self.draw_row(pen, cfg, (r.left + 18.0, right), cy, a_exp, row_only);
+        }
+        if swiping {
+            self.cur_dx = 0.0;
+            pen.transform(&self.xf());
+            unsafe { pen.rt.PopAxisAlignedClip() };
+        }
+    }
+
+    /// The covers, the record behind them (`rec` of the way out) and the arrow.
+    fn draw_cover(&mut self, pen: Pen, r: D2D_RECT_F, radius: f32, rec: f32, pres: f32, dark: f32) {
+        let cf = ease(self.cover_fade.value);
+        // A cover is a little smaller while it crossfades in.
+        let small = if reduced() { 1.0 } else { lerp(0.86, 1.0, cf) };
+        let (cs, cx, cy) = (r.right - r.left, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let out = cs * 0.42 * rec * self.swap.slide(self.now);
+        if rec > 0.002 && out >= 1.0 {
+            let (label, a) = (self.label_color(), pres * clamp01(rec * 3.0));
+            self.draw_record(pen, v2(cx + out, cy), cs * 0.47, label, a);
+            let fades = self.picture().px.is_some() && self.picture().arrival == Arrival::Crossfade;
+            let edge = r.right - if fades { cs * (1.0 - small) / 2.0 } else { 0.0 };
             self.mark = Some(Mark {
-                c: v2(c.X + self.cur_dx, c.Y),
+                c: v2(cx + out + self.cur_dx, cy),
                 r: cs * 0.47,
                 edge: edge + self.cur_dx,
-                alpha: pres * clamp01(rec * 3.0) * (1.0 - dark),
+                alpha: a * (1.0 - dark),
                 color: if luminance(label) > 0.6 { INK } else { PAPER },
                 area: RECT::default(),
                 under: Vec::new(),
             });
         }
-        for (i, p) in self.pictures.iter().enumerate().filter(|_| !row_only) {
+        for (i, p) in self.pictures.iter().enumerate() {
             let (mut a, sc) = match p.arrival {
                 Arrival::Done => (pres, 1.0),
-                Arrival::Crossfade => (pres * cf, if p.bmp.is_some() { cover_size } else { 1.0 }),
+                Arrival::Crossfade => (pres * cf, if p.bmp.is_some() { small } else { 1.0 }),
                 Arrival::Over(at) => (pres * ease(part(self.now, at, COVER_MS)), 1.0),
             };
             if self.pictures.get(i + 1).is_some_and(|p| p.arrival == Arrival::Crossfade) {
@@ -1994,160 +2025,83 @@ impl Notch {
                 continue;
             }
             let Some(cover) = &p.bmp else {
-                self.draw_note(rt, gfx, b, &f.glyph, cover_r, radius, a);
+                self.draw_note(pen, r, radius, a);
                 continue;
             };
-            let (cx, cy) = ((cover_r.left + cover_r.right) / 2.0, (cover_r.top + cover_r.bottom) / 2.0);
-            let rr_ = rect(cx - cs * sc / 2.0, cy - cs * sc / 2.0, cs * sc, cs * sc);
-            draw_bitmap_rounded(rt, cover, rr_, radius * sc, a);
+            let r = rect(cx - cs * sc / 2.0, cy - cs * sc / 2.0, cs * sc, cs * sc);
+            draw_bitmap_rounded(pen.rt, cover, r, radius * sc, a);
             if p.dark_edge {
-                self.draw_edge(rt, b, rr_, radius * sc, a);
+                self.draw_edge(pen, r, radius * sc, a);
             }
         }
         let arrow = self.arrow.value(self.now) * pres;
-        if arrow > 0.0 && !row_only {
-            self.draw_arrow(rt, gfx, b, v2(cover_r.right - 16.0, cover_r.top + 16.0), arrow);
+        if arrow > 0.0 {
+            self.draw_arrow(pen, v2(r.right - 16.0, r.top + 16.0), arrow);
         }
+    }
 
-        let right = r.right - lerp(14.0, 18.0, t);
-        let tx = cover_r.right + lerp(10.0, 14.0, t) + peek;
-        let eq_w = 16.0;
-
-        // --- collapsed: song name (+ mini equalizer) or the visualizer
-        let hud = ease(self.hud.value);
-        let a_col = clamp01(1.0 - t * 2.2) * pres * (1.0 - hud);
-        let vz = ease(self.viz.value);
-        let cyc = (crow.top + crow.bottom) / 2.0;
-        self.eq_rect = rect(right - eq_w, cyc - 7.0, eq_w, 14.0);
-        self.viz_rect = D2D_RECT_F { left: tx, top: crow.top + 6.0, right, bottom: crow.bottom - 6.0 };
-        self.viz_hit = (vz > 0.5 && a_col > 0.5).then_some(self.viz_rect);
-        // Hovering with expand-on-hover off: the song name (or visualizer) slides
-        // away and a timeline takes its place, with buttons popping out at its sides.
-        let d = if t < 0.01 { ease(self.drawer.value) } else { 0.0 };
-        let a_row = a_col * (1.0 - d);
-        self.viz_hit = (vz > 0.5 && a_row > 0.5).then_some(self.viz_rect);
-        if a_row > 0.002 {
-            if vz < 0.999 {
-                let lift = if reduced() { 0.0 } else { vz * 10.0 + d * 10.0 };
-                self.draw_eq_end(rt, gfx, b, a_row * (1.0 - vz));
-                let text_r = D2D_RECT_F { left: tx, top: crow.top, right: right - eq_w - 10.0, bottom: crow.bottom };
-                self.text_rect = text_r;
-                // The strip a scrolling-title frame repaints: always solid black pill.
-                self.text_band =
-                    D2D_RECT_F { left: tx - 1.0, top: cyc - 11.0, right: self.eq_rect.right + 1.0, bottom: cyc + 11.0 };
-                self.draw_marquee(rt, b, text_r, a_row * (1.0 - vz), ch, lift);
-            }
-            if vz > 0.001 {
-                self.draw_viz(rt, gfx, b, self.viz_rect, a_row, vz);
-                let sp = self.speaker.value(self.now);
-                if sp > 0.0 {
-                    self.hide_viz_end(rt, crow, sp);
-                    self.draw_speaker_hint(rt, gfx, b, a_row * vz * sp);
-                }
-            }
-        }
-        if d > 0.002 {
-            self.draw_hover_bar(rt, gfx, b, crow, tx, right, d, a_col);
-        }
-
-        if hud > 0.002 && t < 0.5 {
-            let area = D2D_RECT_F { left: tx, top: crow.top, right, bottom: crow.bottom };
-            self.draw_hud(rt, gfx, b, area, clamp01(1.0 - t * 2.2) * pres * hud);
-        }
-
-        // --- expanded: title, artist, controls, timeline
-        let a_exp = clamp01(t * 2.0 - 1.0) * pres;
-        if a_exp > 0.002 {
-            let slide = (1.0 - a_exp) * 6.0;
+    /// The open player's timeline, with shuffle and repeat at its ends.
+    fn draw_row(&mut self, pen: Pen, cfg: &Config, (mut l, mut r): (f32, f32), cy: f32, a: f32, row_only: bool) {
+        for (cmd, state) in [(Cmd::Shuffle, self.track.shuffle.map(|on| on as u8)), (Cmd::Repeat, self.track.repeat)] {
+            let Some(state) = state else { continue };
+            let left = cmd == Cmd::Shuffle;
             if !row_only {
-                self.draw_player(rt, gfx, b, r, cover_r, (tx, right), a_exp, hud);
+                let br = rect(if left { l - 3.0 } else { r - 19.0 }, cy - 11.0, 22.0, 22.0);
+                self.button_glow(pen, cmd, br, a);
+                self.draw_mode(pen, cmd, br, state, a);
+                self.buttons.push((cmd, br));
             }
-
-            // timeline row
-            let cy = r.bottom - 24.0 + slide * 0.5;
-            let lx = r.left + 18.0;
-            // Shuffle and repeat sit at the two ends of the row, when supported.
-            let mut row_l = lx;
-            let mut row_r = right;
-            if let Some(on) = self.track.shuffle {
-                if !row_only {
-                    let br = rect(row_l - 3.0, cy - 11.0, 22.0, 22.0);
-                    self.button_glow(rt, b, Cmd::Shuffle, br, a_exp);
-                    self.draw_shuffle(rt, gfx, b, br, on, a_exp);
-                    self.buttons.push((Cmd::Shuffle, br));
-                }
-                row_l += 26.0;
-            }
-            if let Some(mode) = self.track.repeat {
-                if !row_only {
-                    let br = rect(row_r - 19.0, cy - 11.0, 22.0, 22.0);
-                    self.button_glow(rt, b, Cmd::Repeat, br, a_exp);
-                    self.draw_repeat(rt, gfx, b, br, mode, a_exp);
-                    self.buttons.push((Cmd::Repeat, br));
-                }
-                row_r -= 26.0;
-            }
-            if self.track.dur > 0.0 {
-                // While scrubbing, the knob and the time follow the mouse.
-                let pos = if self.scrubbing { self.scrub_frac as f64 * self.track.dur } else { self.track.position() };
-                b.SetColor(&hex(GREY, a_exp));
-                if let Some(l) = gfx.layout(&fmt_time(pos), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
-                if let Some(l) = gfx.layout(&fmt_time(self.track.dur), &f.small, 60.0, 20.0) {
-                    rt.DrawTextLayout(v2(row_r - l.w, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
-                // Everything in this row that moves by itself, hills included.
-                self.row_rect = D2D_RECT_F { left: row_l, top: cy - 28.0, right: row_r, bottom: cy + 14.0 };
-                let (x0, x1) = (row_l + 40.0, row_r - 40.0);
-                let frac = self.playhead(pos);
-                if self.track.can_seek && a_exp > 0.5 {
-                    let hit = D2D_RECT_F { left: x0 - 8.0, top: cy - 14.0, right: x1 + 8.0, bottom: cy + 14.0 };
-                    self.timeline_hit = Some((hit, x0, x1));
-                }
-                match cfg.timeline {
-                    1 => self.draw_hills(rt, gfx, b, x0, x1, cy, frac, a_exp),
-                    2 => {
-                        let bh = 4.0;
-                        b.SetColor(&hex(PAPER, a_exp * 0.16));
-                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, x1 - x0, bh), bh / 2.0), b);
-                        let fw = ((x1 - x0) * frac).max(bh);
-                        b.SetColor(&rgb(self.accent(), a_exp));
-                        rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, fw, bh), bh / 2.0), b);
-                    }
-                    _ => self.draw_writing(rt, b, x0, x1, cy, frac, a_exp),
-                }
-            } else {
-                self.row_rect = D2D_RECT_F::default();
-                let s = if self.track.playing { "Playing" } else { "Paused" };
-                if let Some(l) = gfx.layout(s, &f.small, 120.0, 20.0) {
-                    b.SetColor(&hex(GREY, a_exp));
-                    rt.DrawTextLayout(v2(row_l, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
-            }
+            *(if left { &mut l } else { &mut r }) += if left { 26.0 } else { -26.0 };
         }
-        if swiping {
-            self.cur_dx = 0.0;
-            rt.SetTransform(&self.xf());
-            rt.PopAxisAlignedClip();
+        if self.track.dur <= 0.0 {
+            self.row_rect = D2D_RECT_F::default();
+            let s = if self.track.playing { "Playing" } else { "Paused" };
+            if let Some(t) = pen.gfx.layout(s, &pen.f.small, 120.0, 20.0) {
+                pen.write(&t, l, cy - t.h / 2.0, hex(GREY, a));
+            }
+            return;
+        }
+        let pos = self.shown_pos();
+        self.draw_times(pen, pos, (l, r), cy, a);
+        // Everything in this row that moves by itself, hills included.
+        self.row_rect = D2D_RECT_F { left: l, top: cy - 28.0, right: r, bottom: cy + 14.0 };
+        let (x0, x1) = (l + 40.0, r - 40.0);
+        if self.track.can_seek && a > 0.5 {
+            let hit = D2D_RECT_F { left: x0 - 8.0, top: cy - 14.0, right: x1 + 8.0, bottom: cy + 14.0 };
+            self.timeline_hit = Some((hit, x0, x1));
+        }
+        let frac = self.playhead(pos);
+        match cfg.timeline {
+            1 => self.draw_hills(pen, x0, x1, cy, frac, a),
+            2 => progress(pen, rect(x0, cy - 2.0, x1 - x0, 4.0), frac, hex(PAPER, a * 0.16), rgb(self.accent(), a)),
+            _ => self.draw_writing(pen, (x0, x1), cy, frac, a),
+        }
+    }
+
+    /// The time and the song's length at the ends of a row; returns their widths.
+    fn draw_times(&self, pen: Pen, pos: f64, (l, r): (f32, f32), cy: f32, a: f32) -> (f32, f32) {
+        let time = |secs: f64, right: bool| {
+            pen.gfx.layout(&fmt_time(secs), &pen.f.small, 60.0, 20.0).map_or(0.0, |t| {
+                pen.write(&t, if right { r - t.w } else { l }, cy - t.h / 2.0, hex(GREY, a));
+                t.w
+            })
+        };
+        (time(pos, false), time(self.track.dur, true))
+    }
+
+    /// Where the song is. While scrubbing, that follows the mouse.
+    fn shown_pos(&self) -> f64 {
+        if self.scrubbing {
+            self.scrub_frac as f64 * self.track.dur
+        } else {
+            self.track.position()
         }
     }
 
     /// The open player's song name, buttons, app icon and messages.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_player(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        r: D2D_RECT_F,
-        cover_r: D2D_RECT_F,
-        (tx, right): (f32, f32),
-        a_exp: f32,
-        hud: f32,
-    ) {
-        let top = r.top + 18.0 + (1.0 - a_exp) * 6.0;
-        let a_text = a_exp * (1.0 - hud);
+    fn draw_player(&mut self, pen: Pen, r: D2D_RECT_F, cover: D2D_RECT_F, (tx, right): (f32, f32), a: f32, hud: f32) {
+        let top = r.top + 18.0 + (1.0 - a) * 6.0;
+        let a_text = a * (1.0 - hud);
         let line = self.volume_line.value(self.now);
         let (old, new) = self.swap.text(self.now);
         let rise = if reduced() { 0.0 } else { (1.0 - ease(new)) * 4.0 };
@@ -2159,99 +2113,60 @@ impl Notch {
                 continue;
             }
             if let Some(l) = title {
-                b.SetColor(&hex(PAPER, a));
-                rt.DrawTextLayout(v2(tx, y + 5.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                pen.write(l, tx, y + 5.0, hex(PAPER, a));
             }
             if let Some(l) = artist {
-                b.SetColor(&hex(GREY, a * (1.0 - line)));
-                rt.DrawTextLayout(v2(tx, y + 31.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                pen.write(l, tx, y + 31.0, hex(GREY, a * (1.0 - line)));
             }
         }
         if line > 0.0 {
-            let font = self.fonts.as_ref().map(|f| &f.exp_artist);
-            if let Some(l) = font.and_then(|f| gfx.layout("Scroll for volume", f, EXP_ARTIST_W, 24.0)) {
-                b.SetColor(&hex(GREY, a_text * line));
-                rt.DrawTextLayout(v2(tx, top + 31.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if let Some(l) = pen.gfx.layout("Scroll for volume", &pen.f.exp_artist, EXP_ARTIST_W, 24.0) {
+                pen.write(&l, tx, top + 31.0, hex(GREY, a_text * line));
             }
         }
 
-        let bs = 30.0;
-        let gap = 4.0;
+        let (bs, gap) = (30.0, 4.0);
         let bx = right - (bs * 3.0 + gap * 2.0) + 4.0;
-        let by = top + (64.0 - bs) / 2.0;
         for (i, cmd) in [Cmd::Prev, Cmd::Toggle, Cmd::Next].into_iter().enumerate() {
-            let br = rect(bx + i as f32 * (bs + gap), by, bs, bs);
-            self.button_glow(rt, b, cmd, br, a_exp);
+            let br = rect(bx + i as f32 * (bs + gap), top + 17.0, bs, bs);
+            self.button_glow(pen, cmd, br, a);
             if cmd == Cmd::Toggle {
                 // play / pause sits in a ring of the accent color
-                let rad = bs / 2.0 - 0.75;
-                let e = D2D1_ELLIPSE { point: v2(br.left + bs / 2.0, br.top + bs / 2.0), radiusX: rad, radiusY: rad };
-                b.SetColor(&rgb(self.accent(), a_exp));
-                rt.DrawEllipse(&e, b, 1.5, None);
+                pen.ring(v2(br.left + 15.0, br.top + 15.0), 14.25, 1.5, rgb(self.accent(), a));
             } else {
-                b.SetColor(&hex(PAPER, a_exp));
+                pen.color(hex(PAPER, a));
             }
-            self.draw_icon(rt, gfx, b, cmd, br);
+            self.draw_icon(pen, cmd, br);
             self.buttons.push((cmd, br));
         }
         // Which app is playing: its icon on the cover's corner.
         if let Some(badge) = &self.badge {
-            let bs2 = 18.0;
-            let br = rect(cover_r.right - bs2 + 4.0, cover_r.bottom - bs2 + 4.0, bs2, bs2);
-            b.SetColor(&hex(0x000000, a_exp));
-            rt.FillRoundedRectangle(
-                &rr(
-                    D2D_RECT_F {
-                        left: br.left - 2.0,
-                        top: br.top - 2.0,
-                        right: br.right + 2.0,
-                        bottom: br.bottom + 2.0,
-                    },
-                    6.0,
-                ),
-                b,
-            );
-            draw_bitmap_rounded(rt, badge, br, 4.0, a_exp);
+            let (x, y) = (cover.right - 14.0, cover.bottom - 14.0);
+            pen.fill(rect(x - 2.0, y - 2.0, 22.0, 22.0), 6.0, hex(0x000000, a));
+            draw_bitmap_rounded(pen.rt, badge, rect(x, y, 18.0, 18.0), 4.0, a);
         }
         if hud > 0.002 {
             let area = D2D_RECT_F { left: tx, top: top + 4.0, right: bx - 10.0, bottom: top + 54.0 };
-            self.draw_hud(rt, gfx, b, area, a_exp * hud);
+            self.draw_hud(pen, area, a * hud);
         }
     }
 
     /// What stands in for a cover: a music note on a grey square.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_note(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        glyph: &IDWriteTextFormat,
-        r: D2D_RECT_F,
-        radius: f32,
-        a: f32,
-    ) {
-        b.SetColor(&hex(0x2a2a31, a));
-        rt.FillRoundedRectangle(&rr(r, radius), b);
+    fn draw_note(&self, pen: Pen, r: D2D_RECT_F, radius: f32, a: f32) {
+        pen.fill(r, radius, hex(0x2a2a31, a));
         let cs = r.right - r.left;
-        if let Some(g) = gfx.layout("♪", glyph, cs, cs) {
+        if let Some(g) = pen.gfx.layout("♪", &pen.f.glyph, cs, cs) {
             let s = cs / 34.0;
-            b.SetColor(&hex(0x9a9aa6, a));
-            let mut m = self.xf();
-            m.M11 *= s;
-            m.M22 *= s;
-            m.M31 += (r.left + (cs - g.w * s) / 2.0) * self.k;
-            m.M32 += (r.top + (cs - g.h * s) / 2.0) * self.k;
-            rt.SetTransform(&m);
-            rt.DrawTextLayout(v2(0.0, 0.0), &g.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            rt.SetTransform(&self.xf());
+            pen.transform(&self.zoomed(r.left + (cs - g.w * s) / 2.0, r.top + (cs - g.h * s) / 2.0, s));
+            pen.write(&g, 0.0, 0.0, hex(0x9a9aa6, a));
+            pen.transform(&self.xf());
         }
     }
 
     /// A faint line just inside a cover whose edges are as black as the notch,
     /// so it still reads as a cover. Whole pixels wide and on whole pixels, so
     /// it is crisp at any scale.
-    unsafe fn draw_edge(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, radius: f32, a: f32) {
+    fn draw_edge(&self, pen: Pen, r: D2D_RECT_F, radius: f32, a: f32) {
         let k = self.k;
         let w = k.round().max(1.0) / k;
         let line = D2D_RECT_F {
@@ -2260,8 +2175,7 @@ impl Notch {
             right: (r.right * k).round() / k - w / 2.0,
             bottom: (r.bottom * k).round() / k - w / 2.0,
         };
-        b.SetColor(&hex(PAPER, a * 0.2));
-        rt.DrawRoundedRectangle(&rr(line, radius - w / 2.0), b, w, None);
+        pen.outline(line, radius - w / 2.0, w, hex(PAPER, a * 0.2));
     }
 
     /// Keeps a copy of the pixels the mark moves over.
@@ -2303,36 +2217,21 @@ impl Notch {
     /// A record: grooves, a lit edge, a still sheen, and a label in the cover's
     /// color. The mark that turns is painted on top, see [`Mark`].
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_record(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        c: windows_numerics::Vector2,
-        r: f32,
-        label: [f32; 3],
-        a: f32,
-    ) {
-        let e = |rad: f32| D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad };
-        b.SetColor(&hex(0x2e2823, a));
-        rt.FillEllipse(&e(r), b);
-        b.SetColor(&hex(0x3d352d, a));
+    fn draw_record(&self, pen: Pen, c: Vector2, r: f32, label: [f32; 3], a: f32) {
+        pen.disc(c, r, hex(0x2e2823, a));
         for f in [0.9, 0.8, 0.7, 0.6, 0.5] {
-            rt.DrawEllipse(&e(r * f), b, 0.8, None);
+            pen.ring(c, r * f, 0.8, hex(0x3d352d, a));
         }
         // where the light catches the grooves
         for (a0, a1, w, o) in [(-2.5f32, -1.6f32, 0.24, 0.12), (0.65, 1.55, 0.2, 0.09)] {
-            if let Some(g) = arc_path(gfx, c, r * 0.7, a0, a1) {
-                b.SetColor(&hex(PAPER, a * o));
-                rt.DrawGeometry(&g, b, r * w, None);
+            if let Some(g) = arc_path(pen.gfx, c, r * 0.7, a0, a1) {
+                pen.color(hex(PAPER, a * o));
+                unsafe { pen.rt.DrawGeometry(&g, pen.b, r * w, None) };
             }
         }
-        b.SetColor(&hex(0x6b5f52, a));
-        rt.DrawEllipse(&e(r - 0.6), b, 1.2, None);
-        b.SetColor(&rgb(label, a));
-        rt.FillEllipse(&e(r * 0.34), b);
-        b.SetColor(&hex(0x000000, a));
-        rt.FillEllipse(&e(r * 0.055), b);
+        pen.ring(c, r - 0.6, 1.2, hex(0x6b5f52, a));
+        pen.disc(c, r * 0.34, rgb(label, a));
+        pen.disc(c, r * 0.055, hex(0x000000, a));
     }
 
     /// Where the playhead is drawn (0..1) when the song is at `pos` seconds.
@@ -2349,16 +2248,7 @@ impl Notch {
     /// parts show the sound heard there. What's still to come is a dotted line,
     /// with dim bars where an earlier play was heard.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_writing(
-        &self,
-        rt: &ID2D1RenderTarget,
-        b: &ID2D1SolidColorBrush,
-        x0: f32,
-        x1: f32,
-        cy: f32,
-        frac: f32,
-        alpha: f32,
-    ) {
+    fn draw_writing(&self, pen: Pen, (x0, x1): (f32, f32), cy: f32, frac: f32, alpha: f32) {
         let (pitch, bw, max_h) = (4.0, 2.0, 22.0);
         let n = ((x1 - x0) / pitch).floor().max(2.0) as usize;
         let left = x0 + ((x1 - x0) - (n - 1) as f32 * pitch) / 2.0;
@@ -2366,8 +2256,7 @@ impl Notch {
         let acc = rgb(self.accent(), alpha);
         let bar = |x: f32, lvl: f32, color: D2D1_COLOR_F| {
             let h = (3.0 + lvl * (max_h - 3.0)).round();
-            b.SetColor(&color);
-            rt.FillRoundedRectangle(&rr(rect(x - bw / 2.0, cy - h / 2.0, bw, h), bw / 2.0), b);
+            pen.fill(rect(x - bw / 2.0, cy - h / 2.0, bw, h), bw / 2.0, color);
         };
         let height = |v: f32| 0.12 + 0.88 * v;
         // While it runs back, the played part is still the last song's. What is
@@ -2395,34 +2284,27 @@ impl Notch {
                 }
             }
             if dot > 0.0 {
-                b.SetColor(&hex(GREY, alpha * 0.45 * dot));
-                rt.FillEllipse(&D2D1_ELLIPSE { point: v2(x, cy), radiusX: 0.9, radiusY: 0.9 }, b);
+                pen.disc(v2(x, cy), 0.9, hex(GREY, alpha * 0.45 * dot));
             }
         }
         let over = self.scrubbing
             || self.mouse.is_some_and(|(mx, my)| (my - cy).abs() < 14.0 && mx > x0 - 8.0 && mx < x1 + 8.0);
         let w = if over { 3.0 } else { 2.0 };
-        b.SetColor(&self.head_color(alpha));
-        rt.FillRoundedRectangle(&rr(rect(px - w / 2.0, cy - max_h / 2.0 - 1.0, w, max_h + 2.0), w / 2.0), b);
+        pen.fill(rect(px - w / 2.0, cy - max_h / 2.0 - 1.0, w, max_h + 2.0), w / 2.0, self.head_color(alpha));
     }
 
     /// Collapsed visualizer: the same soft, layered hills as the timeline,
     /// stretched across the notch and swaying with the live output level.
-    unsafe fn draw_viz(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        r: D2D_RECT_F,
-        alpha: f32,
-        grow: f32,
-    ) {
+    fn draw_viz(&self, pen: Pen, r: D2D_RECT_F, alpha: f32, grow: f32) {
         let base = r.bottom - 2.0;
         // a quiet baseline the hills rise from
-        b.SetColor(&rgb(self.palette[0].map(|c| c * 0.45 + 0.08), alpha * grow));
-        rt.FillRoundedRectangle(&rr(rect(r.left, base - 1.0, r.right - r.left, 3.0), 1.5), b);
+        pen.fill(
+            rect(r.left, base - 1.0, r.right - r.left, 3.0),
+            1.5,
+            rgb(self.palette[0].map(|c| c * 0.45 + 0.08), alpha * grow),
+        );
         let amp = grow * (0.35 + 0.95 * self.play.value);
-        self.hill_layers(rt, gfx, b, r.left, r.right, base, r.bottom - r.top - 3.0, 4, alpha * grow, amp);
+        self.hill_layers(pen, r.left, r.right, base, r.bottom - r.top - 3.0, 4, alpha * grow, amp);
     }
 
     /// Peak positions/widths/heights for the three hill layers.
@@ -2520,19 +2402,7 @@ impl Notch {
     /// Three translucent layers of smooth peaks, tinted from the album palette.
     /// Peak heights follow the recent audio level; peak positions drift slowly.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn hill_layers(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        x0: f32,
-        end: f32,
-        base: f32,
-        max_h: f32,
-        k: usize,
-        alpha: f32,
-        amp_scale: f32,
-    ) {
+    fn hill_layers(&self, pen: Pen, x0: f32, end: f32, base: f32, max_h: f32, k: usize, alpha: f32, amp_scale: f32) {
         let wdt = end - x0;
         if wdt <= 18.0 || alpha <= 0.002 {
             return;
@@ -2541,22 +2411,16 @@ impl Notch {
         const N: usize = 48;
         let sets = self.bump_set(x0, end, max_h, k, amp_scale);
         for (layer, bumps) in sets.iter().enumerate() {
-            let Ok(g) = gfx.d2d.CreatePathGeometry() else { return };
-            let Ok(sink) = g.Open() else { return };
-            sink.BeginFigure(v2(x0, base), D2D1_FIGURE_BEGIN_FILLED);
-            for n in 0..=N {
-                let x = x0 + wdt * n as f32 / N as f32;
-                sink.AddLine(v2(x, base - hill_height(bumps, k, x, x0, end, max_h)));
+            let mut line = [(0.0, 0.0); N + 3]; // starts and ends on the ground
+            for (n, p) in line[1..=N + 1].iter_mut().enumerate() {
+                let x = wdt * n as f32 / N as f32;
+                *p = (x, -hill_height(bumps, k, x0 + x, x0, end, max_h));
             }
-            sink.AddLine(v2(end, base));
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_err() {
-                return;
-            }
+            line[N + 2] = (wdt, 0.0);
             // Tint each layer toward white so the stack reads as soft light.
             let c = self.palette[layer].map(|v| v * 0.5 + 0.5);
-            b.SetColor(&rgb(c, alpha * [0.5, 0.56, 0.66][layer]));
-            rt.FillGeometry(&g, b, None);
+            pen.color(rgb(c, alpha * [0.5, 0.56, 0.66][layer]));
+            pen.solid(polygon(&pen.gfx.d2d, v2(x0, base), &line));
         }
     }
 
@@ -2564,17 +2428,7 @@ impl Notch {
     /// from the played part and sway with the music; a ring knob marks the
     /// playhead and the rest of the track stays a quiet flat line.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_hills(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        x0: f32,
-        x1: f32,
-        cy: f32,
-        frac: f32,
-        alpha: f32,
-    ) {
+    fn draw_hills(&self, pen: Pen, x0: f32, x1: f32, cy: f32, frac: f32, alpha: f32) {
         let th = 5.0;
         let knob = 8.0;
         let px = x0 + frac.clamp(0.0, 1.0) * (x1 - x0);
@@ -2583,161 +2437,104 @@ impl Notch {
         // rest of the track
         let rest = px + knob + 3.0;
         if x1 > rest {
-            b.SetColor(&hex(0xffffff, alpha * 0.32));
-            rt.FillRoundedRectangle(&rr(rect(rest, cy - th / 2.0, x1 - rest, th), th / 2.0), b);
+            pen.fill(rect(rest, cy - th / 2.0, x1 - rest, th), th / 2.0, hex(0xffffff, alpha * 0.32));
         }
         // played track
         if px - x0 > 1.0 {
-            b.SetColor(&rgb(dark, alpha));
-            rt.FillRoundedRectangle(&rr(rect(x0, cy - th / 2.0, px - x0, th), th / 2.0), b);
+            pen.fill(rect(x0, cy - th / 2.0, px - x0, th), th / 2.0, rgb(dark, alpha));
         }
 
         // hills
         let base = cy - th / 2.0 + 1.5;
-        self.hill_layers(rt, gfx, b, x0, px - knob * 0.5, base, 26.0, 3, alpha, 1.0);
+        self.hill_layers(pen, x0, px - knob * 0.5, base, 26.0, 3, alpha, 1.0);
 
         // knob
-        let e = D2D1_ELLIPSE { point: v2(px, cy), radiusX: knob, radiusY: knob };
-        b.SetColor(&rgb(dark, alpha));
-        rt.FillEllipse(&e, b);
-        b.SetColor(&hex(0xffffff, alpha));
-        rt.DrawEllipse(&e, b, 2.5, None);
+        pen.disc(v2(px, cy), knob, rgb(dark, alpha));
+        pen.ring(v2(px, cy), knob, 2.5, hex(0xffffff, alpha));
     }
 
-    /// Volume bar or play/pause feedback, vertically centered in `area`.
-    unsafe fn draw_hud(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        area: D2D_RECT_F,
-        alpha: f32,
-    ) {
-        let Some(f) = self.fonts.as_ref() else { return };
+    /// Volume or mute feedback, vertically centered in `area`.
+    fn draw_hud(&self, pen: Pen, area: D2D_RECT_F, alpha: f32) {
         let cy = (area.top + area.bottom) / 2.0;
-        match self.hud_kind {
-            Hud::Volume(level) => {
-                // speaker
-                let x = area.left + 2.0;
-                b.SetColor(&hex(PAPER, alpha));
-                self.draw_speaker(rt, gfx, b, x, cy, None);
-                // bar
-                let pct = format!("{}%", (level * 100.0).round() as i32);
-                let label = gfx.layout(&pct, &f.col_b, 80.0, 30.0);
-                let lw = label.as_ref().map_or(30.0, |l| l.w);
-                let (x0, x1) = (x + 18.0, area.right - lw - 10.0);
-                if x1 > x0 {
-                    let bh = 5.0;
-                    b.SetColor(&hex(PAPER, alpha * 0.18));
-                    rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, x1 - x0, bh), bh / 2.0), b);
-                    b.SetColor(&rgb(self.accent(), alpha));
-                    let fw = ((x1 - x0) * level).max(bh);
-                    rt.FillRoundedRectangle(&rr(rect(x0, cy - bh / 2.0, fw, bh), bh / 2.0), b);
-                }
-                if let Some(l) = label {
-                    b.SetColor(&hex(PAPER, alpha));
-                    rt.DrawTextLayout(v2(area.right - l.w, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
+        let x = area.left + 2.0;
+        let paper = hex(PAPER, alpha);
+        let (muted, word) = match self.hud_kind {
+            Hud::Volume(level) => (None, format!("{}%", (level * 100.0).round() as i32)),
+            Hud::Mute(muted) => (Some(muted), if muted { "Muted" } else { "Sound on" }.to_string()),
+        };
+        pen.color(paper);
+        self.draw_speaker(pen, x, cy, muted);
+        let Some(l) = pen.gfx.layout(&word, &pen.f.col_b, 200.0, 30.0) else { return };
+        if let Hud::Volume(level) = self.hud_kind {
+            let (x0, x1) = (x + 18.0, area.right - l.w - 10.0);
+            if x1 > x0 {
+                let bar = rect(x0, cy - 2.5, x1 - x0, 5.0);
+                progress(pen, bar, level, hex(PAPER, alpha * 0.18), rgb(self.accent(), alpha));
             }
-            Hud::Mute(muted) => {
-                let x = area.left + 2.0;
-                b.SetColor(&hex(PAPER, alpha));
-                self.draw_speaker(rt, gfx, b, x, cy, Some(muted));
-                let word = if muted { "Muted" } else { "Sound on" };
-                if let Some(l) = gfx.layout(word, &f.col_b, 200.0, 30.0) {
-                    rt.DrawTextLayout(v2(x + 26.0, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
-            }
+            pen.write(&l, area.right - l.w, cy - l.h / 2.0, paper);
+        } else {
+            pen.write(&l, x + 26.0, cy - l.h / 2.0, paper);
         }
     }
 
     /// A speaker in the brush's color: alone, or with a cross or one sound arc.
-    unsafe fn draw_speaker(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        x: f32,
-        cy: f32,
-        muted: Option<bool>,
-    ) {
+    fn draw_speaker(&self, pen: Pen, x: f32, cy: f32, muted: Option<bool>) {
         // One outline, so it also fades evenly.
-        let outline = || -> Result<ID2D1PathGeometry> {
-            let g = gfx.d2d.CreatePathGeometry()?;
-            let s = g.Open()?;
-            s.BeginFigure(v2(x, cy - 3.0), D2D1_FIGURE_BEGIN_FILLED);
-            for (px, py) in [(3.2, -3.0), (9.0, -7.0), (9.0, 7.0), (3.2, 3.0), (0.0, 3.0)] {
-                s.AddLine(v2(x + px, cy + py));
-            }
-            s.EndFigure(D2D1_FIGURE_END_CLOSED);
-            s.Close()?;
-            Ok(g)
-        };
-        if let Ok(g) = outline() {
-            rt.FillGeometry(&g, b, None);
-        }
+        let outline = [(0.0, -3.0), (3.2, -3.0), (9.0, -7.0), (9.0, 7.0), (3.2, 3.0), (0.0, 3.0)];
+        pen.solid(polygon(&pen.gfx.d2d, v2(x, cy), &outline));
         match muted {
             Some(true) => {
-                rt.DrawLine(v2(x + 12.0, cy - 3.0), v2(x + 18.0, cy + 3.0), b, 1.6, &gfx.round);
-                rt.DrawLine(v2(x + 12.0, cy + 3.0), v2(x + 18.0, cy - 3.0), b, 1.6, &gfx.round);
+                pen.line(v2(x + 12.0, cy - 3.0), v2(x + 18.0, cy + 3.0), 1.6);
+                pen.line(v2(x + 12.0, cy + 3.0), v2(x + 18.0, cy - 3.0), 1.6);
             }
-            Some(false) => {
-                if let Some(g) = arc_path(gfx, v2(x + 8.0, cy), 6.5, -0.75, 0.75) {
-                    rt.DrawGeometry(&g, b, 1.6, &gfx.round);
-                }
-            }
+            Some(false) => pen.stroke(arc_path(pen.gfx, v2(x + 8.0, cy), 6.5, -0.75, 0.75), 1.6),
             None => {}
         }
     }
 
     /// The closed bar's right end: the equalizer, or the speaker that says it
     /// can be clicked.
-    unsafe fn draw_eq_end(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, a: f32) {
+    fn draw_eq_end(&self, pen: Pen, a: f32) {
         let sp = self.speaker.value(self.now);
         if sp < 1.0 {
-            self.draw_eq(rt, b, self.eq_rect, a * (1.0 - sp));
+            self.draw_eq(pen, self.eq_rect, a * (1.0 - sp));
         }
         if sp > 0.0 {
-            self.draw_speaker_hint(rt, gfx, b, a * sp);
+            self.draw_speaker_hint(pen, a * sp);
         }
     }
 
-    unsafe fn draw_speaker_hint(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, a: f32) {
+    fn draw_speaker_hint(&self, pen: Pen, a: f32) {
         let r = self.eq_rect;
-        b.SetColor(&hex(if self.muted { GREY } else { PAPER }, a));
-        self.draw_speaker(rt, gfx, b, r.left - 2.0, (r.top + r.bottom) / 2.0, Some(self.muted));
+        pen.color(hex(if self.muted { GREY } else { PAPER }, a));
+        self.draw_speaker(pen, r.left - 2.0, (r.top + r.bottom) / 2.0, Some(self.muted));
     }
 
     /// Fades the visualizer's end to black, to make room for the speaker.
-    unsafe fn hide_viz_end(&self, rt: &ID2D1RenderTarget, row: D2D_RECT_F, a: f32) {
+    fn hide_viz_end(&self, pen: Pen, row: D2D_RECT_F, a: f32) {
         let (x0, x1) = (self.eq_rect.left - 20.0, self.eq_rect.right + 1.0);
         let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP { position, color: hex(0, a) };
         let stops = [stop(0.0, 0.0), stop(0.45, a), stop(1.0, a)];
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(x0, 0.0), endPoint: v2(x1, 0.0) };
-        let shade = rt
-            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            .and_then(|s| rt.CreateLinearGradientBrush(&props, None, &s));
-        if let Ok(shade) = shade {
-            let r = D2D_RECT_F { left: x0, top: row.top + 4.0, right: x1, bottom: row.bottom - 4.0 };
-            rt.FillRectangle(&r, &shade);
+        unsafe {
+            let shade = pen
+                .rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .and_then(|s| pen.rt.CreateLinearGradientBrush(&props, None, &s));
+            if let Ok(shade) = shade {
+                let r = D2D_RECT_F { left: x0, top: row.top + 4.0, right: x1, bottom: row.bottom - 4.0 };
+                pen.rt.FillRectangle(&r, &shade);
+            }
         }
     }
 
     /// A small arrow on the cover: a click opens the music app.
-    unsafe fn draw_arrow(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        c: windows_numerics::Vector2,
-        a: f32,
-    ) {
-        b.SetColor(&hex(0x000000, a * 0.7));
-        rt.FillRoundedRectangle(&rr(rect(c.X - 10.0, c.Y - 10.0, 20.0, 20.0), 6.0), b);
+    fn draw_arrow(&self, pen: Pen, c: Vector2, a: f32) {
+        pen.fill(rect(c.X - 10.0, c.Y - 10.0, 20.0, 20.0), 6.0, hex(0x000000, a * 0.7));
         // One path: the lines would show where they overlap while fading.
-        let path = || -> Result<ID2D1PathGeometry> {
+        let path = || unsafe {
             let p = |x: f32, y: f32| v2(c.X + x, c.Y + y);
-            let g = gfx.d2d.CreatePathGeometry()?;
+            let g = pen.gfx.d2d.CreatePathGeometry()?;
             let s = g.Open()?;
             s.BeginFigure(p(-4.0, 4.0), D2D1_FIGURE_BEGIN_HOLLOW);
             s.AddLine(p(4.0, -4.0));
@@ -2747,12 +2544,10 @@ impl Notch {
             s.AddLine(p(4.0, 2.5));
             s.EndFigure(D2D1_FIGURE_END_OPEN);
             s.Close()?;
-            Ok(g)
+            Result::Ok(g)
         };
-        if let Ok(g) = path() {
-            b.SetColor(&hex(PAPER, a));
-            rt.DrawGeometry(&g, b, 1.6, &gfx.round);
-        }
+        pen.color(hex(PAPER, a));
+        pen.stroke(path().ok(), 1.6);
     }
 
     /// Shows the overlay for a moment.
@@ -2782,121 +2577,67 @@ impl Notch {
     /// Hover controls on the slim bar: a timeline (with times) fades in where the
     /// song name was, and shuffle, repeat and play/pause pop out at its sides
     /// one after another, with a little overshoot.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_hover_bar(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        row: D2D_RECT_F,
-        tx: f32,
-        right: f32,
-        d: f32,
-        alpha: f32,
-    ) {
-        let Some(small) = self.fonts.as_ref().map(|f| f.small.clone()) else { return };
-        let armed = self.drawer_armed();
+    fn draw_hover_bar(&mut self, pen: Pen, row: D2D_RECT_F, (mut x0, right): (f32, f32), d: f32, alpha: f32) {
         let cy = (row.top + row.bottom) / 2.0;
         // staggered "pop": each button scales up from 0.5 with an overshoot
         let pop = |delay: f32| back_out(clamp01((d - delay) / 0.5));
-        let mut x0 = tx;
-        let mut x1 = right;
 
         // play/pause at the far right, repeat beside it, shuffle on the left
-        let s_play = pop(0.15);
-        self.pop_button(rt, gfx, b, Cmd::Toggle, v2(right - 13.0, cy), 28.0, s_play, alpha, armed, None);
-        x1 -= 32.0;
+        self.pop_button(pen, Cmd::Toggle, v2(right - 13.0, cy), pop(0.15), alpha, 0);
+        let mut x1 = right - 32.0;
         if let Some(mode) = self.track.repeat {
-            let s_rep = pop(0.25);
-            self.pop_button(rt, gfx, b, Cmd::Repeat, v2(x1 - 13.0, cy), 26.0, s_rep, alpha, armed, Some(mode));
+            self.pop_button(pen, Cmd::Repeat, v2(x1 - 13.0, cy), pop(0.25), alpha, mode);
             x1 -= 32.0;
         }
         if let Some(on) = self.track.shuffle {
-            let s_shuf = pop(0.35);
-            self.pop_button(rt, gfx, b, Cmd::Shuffle, v2(x0 + 13.0, cy), 26.0, s_shuf, alpha, armed, Some(on as u8));
+            self.pop_button(pen, Cmd::Shuffle, v2(x0 + 13.0, cy), pop(0.35), alpha, on as u8);
             x0 += 32.0;
         }
 
         // the timeline rises into the name's place
         let a = clamp01((d - 0.2) / 0.8) * alpha;
         let y = cy + (1.0 - a.max(0.0001) / alpha.max(0.0001)) * 8.0;
-        if self.track.dur > 0.0 && a > 0.002 {
-            let pos = if self.scrubbing { self.scrub_frac as f64 * self.track.dur } else { self.track.position() };
-            let frac = self.playhead(pos);
-            b.SetColor(&hex(GREY, a));
-            let mut bx0 = x0 + 4.0;
-            let mut bx1 = x1 - 4.0;
-            if let Some(l) = gfx.layout(&fmt_time(pos), &small, 60.0, 20.0) {
-                rt.DrawTextLayout(v2(x0 + 2.0, y - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                bx0 = x0 + 2.0 + l.w + 8.0;
-            }
-            if let Some(l) = gfx.layout(&fmt_time(self.track.dur), &small, 60.0, 20.0) {
-                rt.DrawTextLayout(v2(x1 - 2.0 - l.w, y - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                bx1 = x1 - 2.0 - l.w - 8.0;
-            }
-            if bx1 > bx0 + 10.0 {
-                let bh = 4.0;
-                b.SetColor(&hex(0xffffff, a * 0.16));
-                rt.FillRoundedRectangle(&rr(rect(bx0, y - bh / 2.0, bx1 - bx0, bh), bh / 2.0), b);
-                let kx = bx0 + (bx1 - bx0) * frac;
-                b.SetColor(&rgb(self.accent(), a));
-                rt.FillRoundedRectangle(&rr(rect(bx0, y - bh / 2.0, (kx - bx0).max(bh), bh), bh / 2.0), b);
-                if self.track.can_seek {
-                    let over =
-                        self.mouse.is_some_and(|(mx, my)| (my - cy).abs() < 12.0 && mx > bx0 - 8.0 && mx < bx1 + 8.0);
-                    let kr = if self.scrubbing || over { 6.0 } else { 4.5 };
-                    b.SetColor(&hex(0xffffff, a));
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: v2(kx, y), radiusX: kr, radiusY: kr }, b);
-                    if armed {
-                        let hit = D2D_RECT_F { left: bx0 - 8.0, top: cy - 12.0, right: bx1 + 8.0, bottom: cy + 12.0 };
-                        self.timeline_hit = Some((hit, bx0, bx1));
-                    }
-                }
+        if self.track.dur <= 0.0 || a <= 0.002 {
+            return;
+        }
+        let pos = self.shown_pos();
+        let (w0, w1) = self.draw_times(pen, pos, (x0 + 2.0, x1 - 2.0), y, a);
+        let (x0, x1) = (x0 + w0 + 10.0, x1 - w1 - 10.0);
+        if x1 <= x0 + 10.0 {
+            return;
+        }
+        let frac = self.playhead(pos);
+        progress(pen, rect(x0, y - 2.0, x1 - x0, 4.0), frac, hex(0xffffff, a * 0.16), rgb(self.accent(), a));
+        if self.track.can_seek {
+            let hit = D2D_RECT_F { left: x0 - 8.0, top: cy - 12.0, right: x1 + 8.0, bottom: cy + 12.0 };
+            let over = self.mouse.is_some_and(|(mx, my)| contains(&hit, mx, my));
+            pen.disc(v2(lerp(x0, x1, frac), y), if self.scrubbing || over { 6.0 } else { 4.5 }, hex(0xffffff, a));
+            if self.drawer_armed() {
+                self.timeline_hit = Some((hit, x0, x1));
             }
         }
     }
 
     /// Draws one hover button scaled by `s` around its center (for the pop).
-    /// `state` is shuffle on/off or the repeat mode; `None` means play/pause.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn pop_button(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        cmd: Cmd,
-        c: windows_numerics::Vector2,
-        size: f32,
-        s: f32,
-        alpha: f32,
-        armed: bool,
-        state: Option<u8>,
-    ) {
+    /// `state` is shuffle on/off or the repeat mode.
+    fn pop_button(&mut self, pen: Pen, cmd: Cmd, c: Vector2, s: f32, alpha: f32, state: u8) {
         if s <= 0.001 {
             return;
         }
-        let br = rect(c.X - size / 2.0, c.Y - size / 2.0, size, size);
+        let around = |size: f32| rect(c.X - size / 2.0, c.Y - size / 2.0, size, size);
+        let br = around(if cmd == Cmd::Toggle { 28.0 } else { 26.0 });
         let a = alpha * clamp01(s);
         // scale around the button's center
-        let mut m = self.xf();
-        let k = self.k;
-        m.M11 *= s;
-        m.M22 *= s;
-        m.M31 += c.X * (1.0 - s) * k;
-        m.M32 += c.Y * (1.0 - s) * k;
-        rt.SetTransform(&m);
-        self.button_glow(rt, b, cmd, br, a);
-        let inner = rect(br.left + (size - 22.0) / 2.0, br.top + (size - 22.0) / 2.0, 22.0, 22.0);
-        match (cmd, state) {
-            (Cmd::Shuffle, Some(on)) => self.draw_shuffle(rt, gfx, b, inner, on != 0, a),
-            (Cmd::Repeat, Some(mode)) => self.draw_repeat(rt, gfx, b, inner, mode, a),
-            _ => {
-                b.SetColor(&hex(0xffffff, a));
-                self.draw_icon(rt, gfx, b, cmd, br);
-            }
+        pen.transform(&self.zoomed(c.X * (1.0 - s), c.Y * (1.0 - s), s));
+        self.button_glow(pen, cmd, br, a);
+        if cmd == Cmd::Toggle {
+            pen.color(hex(0xffffff, a));
+            self.draw_icon(pen, cmd, br);
+        } else {
+            self.draw_mode(pen, cmd, around(22.0), state, a);
         }
-        rt.SetTransform(&self.xf());
-        if armed {
+        pen.transform(&self.xf());
+        if self.drawer_armed() {
             self.buttons.push((cmd, br));
         }
     }
@@ -2906,74 +2647,45 @@ impl Notch {
     }
 
     /// Soft circle behind a button under the mouse (brighter while pressed).
-    unsafe fn button_glow(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, cmd: Cmd, br: D2D_RECT_F, a: f32) {
-        let Some((mx, my)) = self.mouse else { return };
-        if !contains(&br, mx, my) {
+    fn button_glow(&self, pen: Pen, cmd: Cmd, br: D2D_RECT_F, a: f32) {
+        if self.mouse.is_some_and(|(mx, my)| contains(&br, mx, my)) {
+            let r = (br.right - br.left) / 2.0;
+            let glow = if self.pressed == Some(cmd) { 0.28 } else { 0.16 };
+            pen.disc(v2(br.left + r, br.top + r), r, hex(0xffffff, a * glow));
+        }
+    }
+
+    /// Shuffle or repeat, in the accent color when it is on.
+    fn draw_mode(&self, pen: Pen, cmd: Cmd, br: D2D_RECT_F, state: u8, a: f32) {
+        let color = if state > 0 { rgb(self.accent(), a) } else { hex(GREY, a * 0.8) };
+        pen.color(color);
+        let (x, y) = (br.left + 4.0, br.top + 6.0);
+        let head = |x: f32, y: f32| pen.solid(polygon(&pen.gfx.d2d, v2(x, y), &[(0.0, -3.0), (4.0, 0.0), (0.0, 3.0)]));
+        if cmd == Cmd::Shuffle {
+            // two crossing paths with arrowheads on the right
+            unsafe {
+                pen.rt.DrawLine(v2(x, y), v2(x + 11.0, y + 10.0), pen.b, 1.6, None);
+                pen.rt.DrawLine(v2(x, y + 10.0), v2(x + 11.0, y), pen.b, 1.6, None);
+            }
+            head(x + 11.0, y);
+            head(x + 11.0, y + 10.0);
             return;
         }
-        let pressed = self.pressed == Some(cmd);
-        b.SetColor(&hex(0xffffff, a * if pressed { 0.28 } else { 0.16 }));
-        let r = (br.right - br.left) / 2.0;
-        rt.FillEllipse(&D2D1_ELLIPSE { point: v2(br.left + r, br.top + r), radiusX: r, radiusY: r }, b);
-    }
-
-    unsafe fn draw_shuffle(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        br: D2D_RECT_F,
-        on: bool,
-        a: f32,
-    ) {
-        let color = if on { rgb(self.accent(), a) } else { hex(GREY, a * 0.8) };
-        b.SetColor(&color);
-        let (x, y) = (br.left + 4.0, br.top + 6.0);
-        // two crossing paths with arrowheads on the right
-        rt.DrawLine(v2(x, y), v2(x + 11.0, y + 10.0), b, 1.6, None);
-        rt.DrawLine(v2(x, y + 10.0), v2(x + 11.0, y), b, 1.6, None);
-        for ty in [y, y + 10.0] {
-            if let Some(g) = triangle(&gfx.d2d, v2(x + 11.0, ty - 3.0), v2(x + 15.0, ty), v2(x + 11.0, ty + 3.0)) {
-                rt.FillGeometry(&g, b, None);
-            }
-        }
-    }
-
-    unsafe fn draw_repeat(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        br: D2D_RECT_F,
-        mode: u8,
-        a: f32,
-    ) {
-        let color = if mode > 0 { rgb(self.accent(), a) } else { hex(GREY, a * 0.8) };
-        b.SetColor(&color);
-        let loop_r =
-            D2D_RECT_F { left: br.left + 4.0, top: br.top + 6.0, right: br.right - 4.0, bottom: br.bottom - 6.0 };
-        rt.DrawRoundedRectangle(&rr(loop_r, 3.5), b, 1.6, None);
+        let around = D2D_RECT_F { left: x, top: y, right: br.right - 4.0, bottom: br.bottom - 6.0 };
+        pen.outline(around, 3.5, 1.6, color);
         // arrow on the top edge, pointing right
-        let tx = loop_r.left + 9.0;
-        if let Some(g) =
-            triangle(&gfx.d2d, v2(tx, loop_r.top - 3.0), v2(tx + 4.0, loop_r.top), v2(tx, loop_r.top + 3.0))
-        {
-            rt.FillGeometry(&g, b, None);
-        }
-        if mode == 1 {
+        head(x + 9.0, y);
+        if state == 1 {
             // repeat one song: a small "1" in the middle
-            if let Some(f) = self.fonts.as_ref() {
-                if let Some(l) = gfx.layout("1", &f.small, 20.0, 20.0) {
-                    let cx = (loop_r.left + loop_r.right) / 2.0;
-                    let cy = (loop_r.top + loop_r.bottom) / 2.0;
-                    rt.DrawTextLayout(v2(cx - l.w / 2.0, cy - l.h / 2.0), &l.l, b, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                }
+            if let Some(l) = pen.gfx.layout("1", &pen.f.small, 20.0, 20.0) {
+                let (cx, cy) = ((around.left + around.right) / 2.0, (around.top + around.bottom) / 2.0);
+                pen.write(&l, cx - l.w / 2.0, cy - l.h / 2.0, color);
             }
         }
     }
 
-    unsafe fn draw_eq(&self, rt: &ID2D1RenderTarget, b: &ID2D1SolidColorBrush, r: D2D_RECT_F, alpha: f32) {
-        b.SetColor(&rgb(self.accent(), alpha));
+    fn draw_eq(&self, pen: Pen, r: D2D_RECT_F, alpha: f32) {
+        pen.color(rgb(self.accent(), alpha));
         let n = 5;
         let bw = (r.right - r.left) / (n * 2 - 1) as f32;
         let h_total = r.bottom - r.top;
@@ -2985,19 +2697,11 @@ impl Notch {
             let lvl = lerp(0.18, active, self.play.value);
             let h = (h_total * lvl).max(bw);
             let x = r.left + i as f32 * bw * 2.0;
-            rt.FillRoundedRectangle(&rr(rect(x, cy - h / 2.0, bw, h), bw / 2.0), b);
+            pen.bar(rect(x, cy - h / 2.0, bw, h), bw / 2.0);
         }
     }
 
-    unsafe fn draw_marquee(
-        &self,
-        rt: &ID2D1RenderTarget,
-        b: &ID2D1SolidColorBrush,
-        tr: D2D_RECT_F,
-        alpha: f32,
-        ch: f32,
-        lift: f32,
-    ) {
+    fn draw_marquee(&self, pen: Pen, tr: D2D_RECT_F, alpha: f32, ch: f32, lift: f32) {
         let Some(title) = &self.lay.title else { return };
         let artist_w = self.lay.artist.as_ref().map_or(0.0, |a| a.w);
         let total = title.w + artist_w;
@@ -3008,71 +2712,42 @@ impl Notch {
 
         let rise = if reduced() { 0.0 } else { 8.0 };
 
-        rt.PushAxisAlignedClip(&tr, D2D1_ANTIALIAS_MODE_ALIASED);
+        unsafe { pen.rt.PushAxisAlignedClip(&tr, D2D1_ANTIALIAS_MODE_ALIASED) };
         if ch < 1.0 {
             if let Some(p) = &self.lay.prev_title {
-                b.SetColor(&hex(PAPER, alpha * (1.0 - ch)));
-                rt.DrawTextLayout(v2(tr.left, y - ch * rise), &p.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                pen.write(p, tr.left, y - ch * rise, hex(PAPER, alpha * (1.0 - ch)));
             }
         }
         let dy = (1.0 - ch) * rise;
         let copies = if overflow { 2 } else { 1 };
         for c in 0..copies {
             let x = tr.left - offset + c as f32 * (total + MARQUEE_GAP);
-            b.SetColor(&hex(PAPER, alpha * ch));
-            rt.DrawTextLayout(v2(x, y + dy), &title.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            pen.write(title, x, y + dy, hex(PAPER, alpha * ch));
             if let Some(a) = &self.lay.artist {
-                b.SetColor(&hex(GREY, alpha * ch));
-                rt.DrawTextLayout(v2(x + title.w, y + dy), &a.l, b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                pen.write(a, x + title.w, y + dy, hex(GREY, alpha * ch));
             }
         }
-        rt.PopAxisAlignedClip();
+        unsafe { pen.rt.PopAxisAlignedClip() };
     }
 
-    unsafe fn draw_icon(&self, rt: &ID2D1RenderTarget, gfx: &Gfx, b: &ID2D1SolidColorBrush, cmd: Cmd, br: D2D_RECT_F) {
-        self.draw_icon_for(rt, gfx, b, cmd, br, self.track.playing)
-    }
-
-    unsafe fn draw_icon_for(
-        &self,
-        rt: &ID2D1RenderTarget,
-        gfx: &Gfx,
-        b: &ID2D1SolidColorBrush,
-        cmd: Cmd,
-        br: D2D_RECT_F,
-        playing: bool,
-    ) {
-        let (cx, cy) = ((br.left + br.right) / 2.0, (br.top + br.bottom) / 2.0);
+    /// Play, pause or skip, in the color set last.
+    fn draw_icon(&self, pen: Pen, cmd: Cmd, br: D2D_RECT_F) {
+        let c = v2((br.left + br.right) / 2.0, (br.top + br.bottom) / 2.0);
+        // `x0` to `x1`, twice `h` high where it is widest.
+        let arrow = |x0: f32, x1: f32, h: f32| pen.solid(polygon(&pen.gfx.d2d, c, &[(x0, -h), (x1, 0.0), (x0, h)]));
         match cmd {
-            Cmd::Toggle => {
+            Cmd::Toggle if self.track.playing => {
                 let u = 8.5;
-                if playing {
-                    let bw = u * 0.34;
-                    for x in [cx - u * 0.5, cx + u * 0.5 - bw] {
-                        rt.FillRoundedRectangle(&rr(rect(x, cy - u * 0.62, bw, u * 1.24), bw / 3.0), b);
-                    }
-                } else if let Some(g) = triangle(
-                    &gfx.d2d,
-                    v2(cx - u * 0.42, cy - u * 0.66),
-                    v2(cx + u * 0.7, cy),
-                    v2(cx - u * 0.42, cy + u * 0.66),
-                ) {
-                    rt.FillGeometry(&g, b, None);
+                let w = u * 0.34;
+                for x in [-u * 0.5, u * 0.5 - w] {
+                    pen.bar(rect(c.X + x, c.Y - u * 0.62, w, u * 1.24), w / 3.0);
                 }
             }
+            Cmd::Toggle => arrow(-3.57, 5.95, 5.61),
             _ => {
-                let d = if matches!(cmd, Cmd::Next) { 1.0 } else { -1.0 };
-                let u = 6.0;
-                for k in [0.0f32, 1.0] {
-                    let off = (k - 0.5) * u * 0.75 * d;
-                    if let Some(g) = triangle(
-                        &gfx.d2d,
-                        v2(cx + off - u * 0.4 * d, cy - u * 0.5),
-                        v2(cx + off + u * 0.4 * d, cy),
-                        v2(cx + off - u * 0.4 * d, cy + u * 0.5),
-                    ) {
-                        rt.FillGeometry(&g, b, None);
-                    }
+                let d = if cmd == Cmd::Next { 1.0 } else { -1.0 };
+                for off in [-2.25 * d, 2.25 * d] {
+                    arrow(off - 2.4 * d, off + 2.4 * d, 3.0);
                 }
             }
         }
@@ -3209,7 +2884,7 @@ impl Notch {
 
     /// Screen position of the collapsed pill's top-left corner for a config.
     fn collapsed_origin(&self, cfg: &Config) -> (f32, f32) {
-        let r = self.mon_rect; // asking Windows again would be slow
+        let r = self.mon.rect;
         let cw = COLLAPSED.0 * self.k;
         let x = match cfg.anchor {
             0 => (r.left + cfg.x_off) as f32,
@@ -3239,6 +2914,19 @@ impl Notch {
         }
         self.drag = Some(Drag { cursor, pill: self.collapsed_origin(cfg) });
         self.kick();
+    }
+
+    /// The mouse button went up somewhere else: nothing was clicked. Returns
+    /// whether the notch was being moved; it stays where it is.
+    pub fn let_go(&mut self, cfg: &Config) -> bool {
+        let moved = self.dragging;
+        if self.drag.take().is_some() {
+            (self.pressed, self.pressed_cover, self.pressed_viz) = (None, false, false);
+            (self.dragging, self.scrubbing, self.swiping, self.swipe_dx) = (false, false, false, 0.0);
+            self.swipe.target = 0.0;
+            self.update_targets(cfg);
+        }
+        moved
     }
 
     /// What a click asked for: a command, a seek, focusing the player, or the end of a drag.
@@ -3500,11 +3188,10 @@ impl Notch {
     #[cfg(feature = "dev")]
     /// Saves the current frame as a PNG (developer screenshot mode).
     pub fn save_png(&self, gfx: &Gfx, path: &str) {
-        let (w, h) = self.size;
+        let w = self.size.0;
         if self.bits.is_null() {
             return;
         }
-        let _ = h;
         let (x0, y0, x1, y1) = self.shown;
         let (cw, ch) = (x1 - x0, y1 - y0);
         let start = ((y0 * w + x0) * 4) as usize;
@@ -3529,8 +3216,15 @@ impl Drop for Notch {
     }
 }
 
+/// A bar that is filled up to `frac` of its length.
+fn progress(pen: Pen, r: D2D_RECT_F, frac: f32, rest: D2D1_COLOR_F, done: D2D1_COLOR_F) {
+    let h = r.bottom - r.top;
+    pen.fill(r, h / 2.0, rest);
+    pen.fill(rect(r.left, r.top, ((r.right - r.left) * frac).max(h), h), h / 2.0, done);
+}
+
 /// An open arc of radius `r` around `c`, from angle `a0` to `a1` (radians).
-fn arc_path(gfx: &Gfx, c: windows_numerics::Vector2, r: f32, a0: f32, a1: f32) -> Option<ID2D1PathGeometry> {
+fn arc_path(gfx: &Gfx, c: Vector2, r: f32, a0: f32, a1: f32) -> Option<ID2D1PathGeometry> {
     unsafe {
         let g = gfx.d2d.CreatePathGeometry().ok()?;
         let s = g.Open().ok()?;
@@ -3665,6 +3359,34 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitialize(None);
         }
+    }
+
+    #[test]
+    fn a_press_that_never_ends_is_forgotten() {
+        start_com();
+        let (gfx, cfg) = (Gfx::new().unwrap(), Config::default());
+        let mut n = playing(&gfx, &cfg, true);
+        let hit = n.timeline_hit.unwrap().0;
+        let (x, y) = (((hit.left + hit.right) / 2.0) as i32 - n.shown.0, hit.bottom as i32 - 14 - n.shown.1);
+        n.lbutton_down(x, y, &cfg);
+        assert!(n.scrubbing && !n.let_go(&cfg));
+        assert!(!n.scrubbing && n.drag.is_none());
+        assert!(n.lbutton_up(x, y, &cfg).seek.is_none());
+    }
+
+    #[test]
+    fn a_hidden_notch_rests() {
+        start_com();
+        let (gfx, cfg) = (Gfx::new().unwrap(), Config::default());
+        let mut n = playing(&gfx, &cfg, false);
+        n.tick(&gfx, &cfg);
+        assert!(!n.is_idle());
+        n.hidden = true;
+        n.tick(&gfx, &cfg);
+        assert!(n.is_idle());
+        n.hidden = false;
+        n.update_targets(&cfg);
+        assert!(!n.is_idle());
     }
 
     /// Pressing play while the player has nothing to play: the timeline stays

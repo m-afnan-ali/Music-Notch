@@ -5,11 +5,14 @@
 //! browser) up or down without touching anything else. If that app can't be
 //! identified, it falls back to the system volume.
 
-use std::time::{Duration, Instant};
+use std::{
+    ptr::null,
+    time::{Duration, Instant},
+};
 
 use crate::apps::{app_names, matches, process_stem};
 use windows::{
-    core::Interface,
+    core::{Interface, Result},
     Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
     Win32::Media::Audio::{
         eMultimedia, eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
@@ -19,10 +22,55 @@ use windows::{
     Win32::System::Threading::GetCurrentProcessId,
 };
 
+/// What the wheel turns: an app's sessions, the one that tells its volume first
+/// (see `rank`), or the whole PC.
+enum Slider {
+    App(Vec<ISimpleAudioVolume>),
+    Pc(IAudioEndpointVolume),
+}
+
+impl Slider {
+    fn level(&self) -> Result<f32> {
+        unsafe {
+            match self {
+                Self::App(s) => s[0].GetMasterVolume(),
+                Self::Pc(s) => s.GetMasterVolumeLevelScalar(),
+            }
+        }
+    }
+
+    fn set_level(&self, to: f32) {
+        unsafe {
+            match self {
+                Self::App(s) => s.iter().for_each(|s| _ = s.SetMasterVolume(to, null())),
+                Self::Pc(s) => _ = s.SetMasterVolumeLevelScalar(to, null()),
+            }
+        }
+    }
+
+    fn muted(&self) -> Result<bool> {
+        let muted = unsafe {
+            match self {
+                Self::App(s) => s[0].GetMute(),
+                Self::Pc(s) => s.GetMute(),
+            }
+        };
+        muted.map(|m| m.as_bool())
+    }
+
+    fn mute(&self, on: bool) {
+        unsafe {
+            match self {
+                Self::App(s) => s.iter().for_each(|s| _ = s.SetMute(on, null())),
+                Self::Pc(s) => _ = s.SetMute(on, null()),
+            }
+        }
+    }
+}
+
 pub struct Volume {
     enumerator: Option<IMMDeviceEnumerator>,
-    /// Sessions found for the last app, reused for a burst of scroll steps. The
-    /// one that tells the app's volume comes first (see `rank`).
+    /// Sessions found for the last app, reused for a burst of scroll steps.
     cache: Option<(String, Instant, Vec<ISimpleAudioVolume>)>,
 }
 
@@ -31,70 +79,49 @@ impl Volume {
         Self { enumerator: None, cache: None }
     }
 
-    /// Changes the playing app's volume by `delta` (e.g. 0.04 = 4%).
-    /// Returns the new level (0..1) and whether it was the app (`true`) or the
-    /// system volume (`false`). A `delta` of 0 only reads the level.
+    /// Changes the playing app's volume by `delta` (e.g. 0.04 = 4%), or the
+    /// PC's if the app can't be found. Returns the new level (0..1).
     /// Turning the volume up also unmutes; turning it down never does.
-    pub fn nudge(&mut self, app: &str, delta: f32) -> Option<(f32, bool)> {
-        let sessions = self.sessions_for(app);
-        unsafe {
-            if let Some(first) = sessions.first() {
-                let level = (first.GetMasterVolume().ok()? + delta).clamp(0.0, 1.0);
-                if delta != 0.0 {
-                    for s in &sessions {
-                        let _ = s.SetMasterVolume(level, std::ptr::null());
-                        if delta > 0.0 {
-                            let _ = s.SetMute(false, std::ptr::null());
-                        }
-                    }
-                }
-                return Some((level, true));
+    pub fn nudge(&mut self, app: &str, delta: f32) -> Option<f32> {
+        self.with(app, |s| {
+            let level = (s.level()? + delta).clamp(0.0, 1.0);
+            s.set_level(level);
+            if delta > 0.0 {
+                s.mute(false);
             }
-            let ep = self.endpoint()?;
-            let level = (ep.GetMasterVolumeLevelScalar().ok()? + delta).clamp(0.0, 1.0);
-            if delta != 0.0 {
-                let _ = ep.SetMasterVolumeLevelScalar(level, std::ptr::null());
-                if delta > 0.0 {
-                    let _ = ep.SetMute(false, std::ptr::null());
-                }
-            }
-            Some((level, false))
-        }
+            Ok(level)
+        })
     }
 
-    /// Whether the playing app is muted (the system volume if it can't be found).
+    /// Whether the playing app is muted.
     pub fn muted(&mut self, app: &str) -> Option<bool> {
-        let sessions = self.sessions_for(app);
-        let muted = unsafe {
-            match sessions.first() {
-                Some(first) => first.GetMute(),
-                None => self.endpoint()?.GetMute(),
-            }
-        };
-        muted.ok().map(|m| m.as_bool())
+        self.with(app, Slider::muted)
     }
 
-    /// Mutes or unmutes the playing app (system volume if it can't be found).
-    /// Returns the new state: true = muted.
+    /// Mutes or unmutes the playing app. Returns the new state: true = muted.
     pub fn toggle_mute(&mut self, app: &str) -> Option<bool> {
-        let sessions = self.sessions_for(app);
-        unsafe {
-            if let Some(first) = sessions.first() {
-                let muted = !first.GetMute().ok()?.as_bool();
-                for s in &sessions {
-                    let _ = s.SetMute(muted, std::ptr::null());
-                }
-                return Some(muted);
-            }
-            let ep = self.endpoint()?;
-            let muted = !ep.GetMute().ok()?.as_bool();
-            let _ = ep.SetMute(muted, std::ptr::null());
-            Some(muted)
-        }
+        self.with(app, |s| {
+            let muted = !s.muted()?;
+            s.mute(muted);
+            Ok(muted)
+        })
     }
 
-    /// The default speakers' volume control.
-    fn endpoint(&mut self) -> Option<IAudioEndpointVolume> {
+    /// A remembered session may be gone, so if it fails this looks once more.
+    fn with<R>(&mut self, app: &str, f: impl Fn(&Slider) -> Result<R>) -> Option<R> {
+        for _ in 0..2 {
+            let sessions = self.sessions_for(app);
+            let slider = if sessions.is_empty() { Slider::Pc(self.speakers()?) } else { Slider::App(sessions) };
+            match f(&slider) {
+                Ok(r) => return Some(r),
+                Err(_) => self.cache = None,
+            }
+        }
+        None
+    }
+
+    /// Something of the default speakers, such as their volume control.
+    fn speakers<T: Interface>(&mut self) -> Option<T> {
         unsafe {
             self.enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?.Activate(CLSCTX_ALL, None).ok()
         }
@@ -121,9 +148,7 @@ impl Volume {
     fn find_sessions(&mut self, app: &str) -> Option<Vec<ISimpleAudioVolume>> {
         let names = app_names(app);
         let own_pid = unsafe { GetCurrentProcessId() };
-        let mgr: IAudioSessionManager2 = unsafe {
-            self.enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?.Activate(CLSCTX_ALL, None).ok()?
-        };
+        let mgr: IAudioSessionManager2 = self.speakers()?;
         let list = unsafe { mgr.GetSessionEnumerator().ok()? };
         let count = unsafe { list.GetCount().ok()? };
 

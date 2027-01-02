@@ -99,6 +99,11 @@ impl Spring {
         self.vel = 0.0;
     }
 
+    /// At rest at a value.
+    pub fn place(&mut self, value: f32) {
+        self.reset(value, value);
+    }
+
     pub fn reset(&mut self, value: f32, target: f32) {
         self.value = value;
         self.target = target;

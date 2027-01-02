@@ -83,15 +83,19 @@ fn apps_folder_item<T: Interface>(app: &str) -> Option<T> {
     unsafe { SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, &HSTRING::from(app)).ok() }
 }
 
+/// Takes over a text Windows made for us, and frees the original.
+pub fn take_text(p: PWSTR) -> Option<String> {
+    unsafe {
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    }
+}
+
 /// Full path of the exe a Start menu entry launches.
 fn start_menu_target(app: &str) -> Option<String> {
     let item: IShellItem2 = apps_folder_item(app)?;
-    unsafe {
-        let p: PWSTR = item.GetString(&PKEY_LINK_TARGET).ok()?;
-        let path = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        (!path.is_empty()).then_some(path)
-    }
+    take_text(unsafe { item.GetString(&PKEY_LINK_TARGET) }.ok()?)
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
@@ -184,12 +188,8 @@ pub fn focus(app: &str) -> bool {
 
 /// A readable name for the app ("Spotify", "Firefox").
 pub fn display_name(app: &str) -> String {
-    let shell = apps_folder_item::<IShellItem>(app).and_then(|item| unsafe {
-        let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
-        let s = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        (!s.is_empty()).then_some(s)
-    });
+    let shell = apps_folder_item::<IShellItem>(app)
+        .and_then(|item| take_text(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?));
     let name = shell.unwrap_or_else(|| {
         let stem = app.rsplit('!').next().unwrap_or(app).trim_end_matches(".exe").trim_end_matches(".EXE");
         let mut c = stem.chars();
@@ -265,6 +265,18 @@ fn bitmap_pixels(bmp: HBITMAP, px: u32) -> Option<(Vec<u8>, u32)> {
     }
 }
 
+/// The kind of window, as its app named it.
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+/// The desktop itself, or a taskbar.
+pub fn is_desktop(hwnd: HWND) -> bool {
+    matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
 /// The exe path of the active window's app, unless it's us or the desktop/taskbar.
 pub fn foreground_app() -> Option<(String, HWND)> {
     unsafe {
@@ -276,10 +288,7 @@ pub fn foreground_app() -> Option<(String, HWND)> {
         if pid == 0 || pid == GetCurrentProcessId() {
             return None;
         }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(fg, &mut buf) as usize;
-        let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        if is_desktop(fg) {
             return None;
         }
         Some((process_path(pid)?, fg))

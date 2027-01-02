@@ -114,7 +114,7 @@ impl Flow {
 }
 
 /// What the glow should be showing, from the app's state.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Scene {
     pub style: i32,
     /// 10 to 100.
@@ -167,6 +167,8 @@ pub struct Edge {
     run: Option<Instant>,
     /// Shows a sample until then.
     sample: Option<Instant>,
+    /// The colors and reach of the last picture.
+    drawn: Option<([[f32; 3]; 3], f32)>,
 }
 
 impl Edge {
@@ -193,6 +195,7 @@ impl Edge {
             waiting: None,
             run: None,
             sample: None,
+            drawn: None,
         }
     }
 
@@ -347,7 +350,7 @@ impl Edge {
         // Colors melt into the next song's.
         let ka = 1.0 - (-dt * 1.8).exp();
         for (c, to) in self.colors.iter_mut().flatten().zip(s.colors.iter().flatten()) {
-            *c += (to - *c) * ka;
+            *c = if (to - *c).abs() < 0.002 { *to } else { lerp(*c, *to, ka) };
         }
         let still = reduced();
         if self.sample.is_some_and(|at| secs(now, at) > SAMPLE_SECS + HOLD_SECS + LEAVE_SECS) {
@@ -355,7 +358,7 @@ impl Edge {
         }
         let (look, opacity) = if let Some(t) = run {
             let front = if still { RUN_SECS } else { t };
-            (Look::Run(front), 1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS)))
+            (Look::Run(front), fade_of_run(t))
         } else if still {
             (Look::Still, 0.7)
         } else if s.showcase && !s.playing {
@@ -387,8 +390,14 @@ impl Edge {
             let ink = ink(&self.colors);
             field.reach = ease_between(self.reach);
             field.light(&look, &ink);
+            // Without animation the same picture mostly still fits.
+            let looks = (self.colors, self.reach);
+            let before = std::mem::replace(&mut self.drawn, (still && run.is_none()).then_some(looks));
+            let same = before.is_some() && before == self.drawn;
             for strip in &mut self.strips {
-                strip.paint(field);
+                if !same || strip.alpha.is_none() {
+                    strip.paint(field);
+                }
                 strip.show(self.notch, alpha);
             }
         }
@@ -451,6 +460,11 @@ fn reach(s: &Scene) -> f32 {
 /// Starts and ends the way between the two sizes softly.
 fn ease_between(reach: f32) -> f32 {
     lerp(SMALL, 1.0, ease(clamp01((reach - SMALL) / (1.0 - SMALL))))
+}
+
+/// How visible a new song's light still is, this many seconds into it.
+fn fade_of_run(t: f32) -> f32 {
+    1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS))
 }
 
 /// The opacity at full loudness.
@@ -528,6 +542,7 @@ struct Field {
     edges: [Vec<Line>; 4],
     lit: [i32; 4],
     profile: [u32; 257],
+    grain: Vec<u8>,
 }
 
 impl Field {
@@ -578,6 +593,7 @@ impl Field {
             edges,
             lit: [deep; 4],
             profile: profile(),
+            grain: grain(),
         }
     }
 
@@ -649,7 +665,7 @@ impl Field {
     }
 
     /// Paints the part of the screen from `at` on, `w` pixels wide.
-    fn paint(&self, out: &mut [u32], at: (i32, i32), w: usize, grain: &[u8]) {
+    fn paint(&self, out: &mut [u32], at: (i32, i32), w: usize) {
         // `at` always lies on a cell.
         let first = at.0 / self.cell;
         let mut cells = vec![0u32; w.div_ceil(self.cell as usize)];
@@ -668,7 +684,7 @@ impl Field {
             }
             last = cy;
             let along = self.reach(cy, self.h, 0).map(|(e, d)| (&self.edges[e][first as usize..], d));
-            let grain = &grain[(cy as usize & 63) * 64..][..64];
+            let grain = &self.grain[(cy as usize & 63) * 64..][..64];
             let grain = |x: usize| grain[(first as usize + x) & 63] as u32;
             // Between the sides only one edge can light a cell.
             match along {
@@ -732,7 +748,6 @@ struct Strip {
     from: (i32, i32),
     at: POINT,
     size: SIZE,
-    grain: Vec<u8>,
     alpha: Option<u8>,
     fresh: bool,
     visible: bool,
@@ -790,7 +805,6 @@ impl Strip {
                 from: (x, y),
                 at: POINT { x: m.left + x, y: m.top + y },
                 size: SIZE { cx: w, cy: h },
-                grain: grain(),
                 alpha: None,
                 fresh: false,
                 visible: false,
@@ -821,7 +835,7 @@ impl Strip {
             let _ = GdiFlush();
             std::slice::from_raw_parts_mut(self.bits, w * self.size.cy as usize)
         };
-        field.paint(out, self.from, w, &self.grain);
+        field.paint(out, self.from, w);
         self.fresh = true;
     }
 
@@ -897,8 +911,8 @@ pub fn picture(s: &Scene, t: Option<f32>, flow: &Flow) -> Vec<u8> {
     let mut f = Field::new(s, reach(s));
     f.light(&t.map_or(Look::Music(flow), Look::Run), &ink(&s.colors));
     let mut out = vec![0u32; (w * h) as usize];
-    f.paint(&mut out, (0, 0), w as usize, &grain());
-    let fade = t.map_or(1.0, |t| 1.0 - ease(clamp01((t - RUN_SECS - STAY_SECS) / FADE_SECS)));
+    f.paint(&mut out, (0, 0), w as usize);
+    let fade = t.map_or(1.0, fade_of_run);
     let alpha = (fade * strength(s) * 255.0).round() as u32;
     out.iter().flat_map(|p| p.to_le_bytes()).map(|v| (v as u32 * alpha / 255) as u8).collect()
 }
@@ -915,12 +929,9 @@ mod tests {
             k,
             bar: RECT { left: x - 100, top: y, right: x + 100, bottom: y + 38 },
             playing: true,
-            showcase: false,
-            small: false,
-            away: false,
             song: 1,
-            cover_due: false,
             colors: [[1.0, 0.2, 0.1], [0.1, 0.9, 0.3], [0.2, 0.3, 1.0]],
+            ..Default::default()
         }
     }
 
@@ -937,7 +948,7 @@ mod tests {
         let mut f = Field::new(s, reach(s));
         f.light(look, &ink(&s.colors));
         let mut out = vec![0; 961 * 601];
-        f.paint(&mut out, (0, 0), 961, &grain());
+        f.paint(&mut out, (0, 0), 961);
         out
     }
 
@@ -957,7 +968,7 @@ mod tests {
                     let (x, y) = (x * f.cell, y * f.cell);
                     let (w, h) = ((w * f.cell).min(961 - x) as usize, (h * f.cell).min(601 - y) as usize);
                     let mut out = vec![0; w * h];
-                    f.paint(&mut out, (x, y), w, &grain());
+                    f.paint(&mut out, (x, y), w);
                     for (i, row) in out.chunks_exact(w).enumerate() {
                         let at = (y as usize + i) * 961 + x as usize;
                         seen[at..at + w].copy_from_slice(row);

@@ -45,7 +45,7 @@ impl Gfx {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let family = pick_family(&dw);
+            let family = first_family(&dw, &[w!("Segoe UI Variable Text"), w!("Segoe UI")], "Segoe UI");
             let brand = load_brand(&dw);
             let ends = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -74,41 +74,29 @@ impl Gfx {
     }
 
     fn to_d2d(&self, rt: &ID2D1RenderTarget, src: &IWICBitmapSource) -> Option<ID2D1Bitmap> {
+        unsafe { rt.CreateBitmapFromWicBitmap(&self.premultiplied(src)?, None).ok() }
+    }
+
+    /// The same picture as premultiplied BGRA.
+    fn premultiplied(&self, src: &IWICBitmapSource) -> Option<IWICFormatConverter> {
         unsafe {
             let conv = self.wic.CreateFormatConverter().ok()?;
-            conv.Initialize(
-                src,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .ok()?;
-            rt.CreateBitmapFromWicBitmap(&conv, None).ok()
+            let to = &GUID_WICPixelFormat32bppPBGRA;
+            conv.Initialize(src, to, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            Some(conv)
         }
     }
 
     /// The system icon font (Segoe Fluent Icons on Windows 11, MDL2 on 10).
     pub fn icon_format(&self, size: f32) -> Result<IDWriteTextFormat> {
-        let fam = first_family(&self.dw, &[w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")])
-            .unwrap_or_else(|| HSTRING::from("Segoe MDL2 Assets"));
-        unsafe {
-            self.dw.CreateTextFormat(
-                &fam,
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("en-us"),
-            )
-        }
+        let names = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")];
+        let family = first_family(&self.dw, &names, "Segoe MDL2 Assets");
+        self.make_format(&family, None, DWRITE_FONT_WEIGHT_NORMAL, size, false)
     }
 
     pub fn format(&self, size: f32, bold: bool, trim: bool) -> Result<IDWriteTextFormat> {
         let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-        self.make_format(&self.family.clone(), None, weight, size, trim)
+        self.make_format(&self.family, None, weight, size, trim)
     }
 
     /// Song names: Bricolage Grotesque (bold or regular).
@@ -208,18 +196,8 @@ impl Gfx {
             let px = px.clamp(16, side.max(16));
             let sc = self.wic.CreateBitmapScaler().ok()?;
             sc.Initialize(&clip, px, px, WICBitmapInterpolationModeHighQualityCubic).ok()?;
-            let conv = self.wic.CreateFormatConverter().ok()?;
-            conv.Initialize(
-                &sc,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
-            .ok()?;
             let mut buf = vec![0u8; (px * px * 4) as usize];
-            conv.CopyPixels(std::ptr::null(), px * 4, &mut buf).ok()?;
+            self.premultiplied(&sc.cast().ok()?)?.CopyPixels(std::ptr::null(), px * 4, &mut buf).ok()?;
             Some((buf, px))
         }
     }
@@ -283,9 +261,9 @@ fn load_brand(dw: &IDWriteFactory) -> Option<IDWriteFontCollection1> {
     }
 }
 
-/// The first installed font family from `names`.
-fn first_family(dw: &IDWriteFactory, names: &[PCWSTR]) -> Option<HSTRING> {
-    unsafe {
+/// The first installed font family from `names`, or `other`.
+fn first_family(dw: &IDWriteFactory, names: &[PCWSTR], other: &str) -> HSTRING {
+    let find = || unsafe {
         let mut coll = None;
         dw.GetSystemFontCollection(&mut coll, false).ok()?;
         let c = coll?;
@@ -294,30 +272,104 @@ fn first_family(dw: &IDWriteFactory, names: &[PCWSTR]) -> Option<HSTRING> {
             (c.FindFamilyName(*name, &mut idx, &mut exists).is_ok() && exists.as_bool())
                 .then(|| HSTRING::from_wide(name.as_wide()))
         })
-    }
-}
-
-fn pick_family(dw: &IDWriteFactory) -> HSTRING {
-    unsafe {
-        let mut coll = None;
-        if dw.GetSystemFontCollection(&mut coll, false).is_ok() {
-            if let Some(c) = coll {
-                for name in [w!("Segoe UI Variable Text"), w!("Segoe UI")] {
-                    let (mut idx, mut exists) = (0u32, BOOL(0));
-                    if c.FindFamilyName(name, &mut idx, &mut exists).is_ok() && exists.as_bool() {
-                        return HSTRING::from_wide(name.as_wide());
-                    }
-                }
-            }
-        }
-        HSTRING::from("Segoe UI")
-    }
+    };
+    find().unwrap_or_else(|| HSTRING::from(other))
 }
 
 pub struct Text {
     pub l: IDWriteTextLayout,
     pub w: f32,
     pub h: f32,
+}
+
+/// What a window is drawn with: where to, the factories, the one brush and the
+/// window's fonts.
+pub struct Pen<'a, F> {
+    pub rt: &'a ID2D1RenderTarget,
+    pub gfx: &'a Gfx,
+    pub b: &'a ID2D1SolidColorBrush,
+    pub f: &'a F,
+}
+
+impl<F> Clone for Pen<'_, F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<F> Copy for Pen<'_, F> {}
+
+impl<F> Pen<'_, F> {
+    /// The color for what is drawn next.
+    pub fn color(&self, c: D2D1_COLOR_F) {
+        unsafe { self.b.SetColor(&c) };
+    }
+
+    pub fn fill(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) {
+        self.color(c);
+        self.bar(r, radius);
+    }
+
+    /// Like `fill`, in the color set last.
+    pub fn bar(&self, r: D2D_RECT_F, radius: f32) {
+        unsafe { self.rt.FillRoundedRectangle(&rr(r, radius), self.b) };
+    }
+
+    /// Square corners.
+    pub fn block(&self, r: D2D_RECT_F, c: D2D1_COLOR_F) {
+        self.color(c);
+        unsafe { self.rt.FillRectangle(&r, self.b) };
+    }
+
+    pub fn outline(&self, r: D2D_RECT_F, radius: f32, width: f32, c: D2D1_COLOR_F) {
+        self.color(c);
+        unsafe { self.rt.DrawRoundedRectangle(&rr(r, radius), self.b, width, None) };
+    }
+
+    pub fn disc(&self, c: Vector2, radius: f32, color: D2D1_COLOR_F) {
+        self.color(color);
+        unsafe { self.rt.FillEllipse(&circle(c, radius), self.b) };
+    }
+
+    pub fn ring(&self, c: Vector2, radius: f32, width: f32, color: D2D1_COLOR_F) {
+        self.color(color);
+        unsafe { self.rt.DrawEllipse(&circle(c, radius), self.b, width, None) };
+    }
+
+    /// Fills a shape in the color set last.
+    pub fn solid(&self, g: Option<ID2D1PathGeometry>) {
+        if let Some(g) = g {
+            unsafe { self.rt.FillGeometry(&g, self.b, None) };
+        }
+    }
+
+    /// Draws along a shape, with round ends, in the color set last.
+    pub fn stroke(&self, g: Option<ID2D1PathGeometry>, width: f32) {
+        if let Some(g) = g {
+            unsafe { self.rt.DrawGeometry(&g, self.b, width, &self.gfx.round) };
+        }
+    }
+
+    pub fn write(&self, t: &Text, x: f32, y: f32, c: D2D1_COLOR_F) {
+        self.color(c);
+        unsafe { self.rt.DrawTextLayout(v2(x, y), &t.l, self.b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+    }
+
+    /// A line with round ends, in the color set last.
+    pub fn line(&self, a: Vector2, b: Vector2, width: f32) {
+        unsafe { self.rt.DrawLine(a, b, self.b, width, &self.gfx.round) };
+    }
+
+    pub fn transform(&self, m: &Matrix3x2) {
+        unsafe { self.rt.SetTransform(m) };
+    }
+
+    pub fn image(&self, bmp: &ID2D1Bitmap, r: D2D_RECT_F, a: f32) {
+        unsafe { self.rt.DrawBitmap(bmp, Some(&r), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+    }
+}
+
+fn circle(c: Vector2, r: f32) -> D2D1_ELLIPSE {
+    D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }
 }
 
 // ------------------------------------------------------------------ geometry helpers
@@ -360,19 +412,19 @@ pub fn identity() -> Matrix3x2 {
     scale(1.0)
 }
 
+/// Premultiplied BGRA.
+const PIXELS: D2D1_PIXEL_FORMAT =
+    D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+
 pub fn rt_props(software: bool) -> D2D1_RENDER_TARGET_PROPERTIES {
     D2D1_RENDER_TARGET_PROPERTIES {
         r#type: if software { D2D1_RENDER_TARGET_TYPE_SOFTWARE } else { D2D1_RENDER_TARGET_TYPE_DEFAULT },
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        pixelFormat: PIXELS,
         dpiX: 96.0,
         dpiY: 96.0,
         usage: D2D1_RENDER_TARGET_USAGE_NONE,
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     }
-}
-
-pub fn bitmap_from_pixels(rt: &ID2D1RenderTarget, px: &[u8], n: u32) -> Option<ID2D1Bitmap> {
-    bitmap_of(rt, px, n, n)
 }
 
 /// Premultiplied BGRA pixels as a bitmap.
@@ -381,14 +433,7 @@ pub fn bitmap_of(rt: &ID2D1RenderTarget, px: &[u8], w: u32, h: u32) -> Option<ID
         return None;
     }
     unsafe {
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0 };
         rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props).ok()
     }
 }
@@ -410,13 +455,14 @@ pub fn draw_bitmap_rounded(rt: &ID2D1RenderTarget, bmp: &ID2D1Bitmap, r: D2D_REC
     }
 }
 
-pub fn triangle(f: &ID2D1Factory, a: Vector2, b: Vector2, c: Vector2) -> Option<ID2D1PathGeometry> {
+/// A closed shape of straight lines, moved by `at`.
+pub fn polygon(f: &ID2D1Factory, at: Vector2, points: &[(f32, f32)]) -> Option<ID2D1PathGeometry> {
+    let p = |i: usize| v2(at.X + points[i].0, at.Y + points[i].1);
     unsafe {
         let g = f.CreatePathGeometry().ok()?;
         let s = g.Open().ok()?;
-        s.BeginFigure(a, D2D1_FIGURE_BEGIN_FILLED);
-        s.AddLine(b);
-        s.AddLine(c);
+        s.BeginFigure(p(0), D2D1_FIGURE_BEGIN_FILLED);
+        (1..points.len()).for_each(|i| s.AddLine(p(i)));
         s.EndFigure(D2D1_FIGURE_END_CLOSED);
         s.Close().ok()?;
         Some(g)
@@ -503,7 +549,7 @@ fn hsv_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
 
 // ------------------------------------------------------------------ monitors
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Mon {
     pub name: String,
     pub rect: RECT,
