@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.4.1] - 2027-01-02
+
+### Fixed
+- The notch and the sliders in Settings no longer stick to the mouse when a Windows prompt comes up while you drag them.
+- Changing the volume or muting works again right away after a music app restarts its sound.
+- A hidden notch no longer keeps working in the background while music plays.
+
+### Changed
+- The code is smaller and simpler. Nothing looks or works differently.
+
 ## [2.4.0] - 2026-12-30
 
 ### Changed
